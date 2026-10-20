@@ -1,21 +1,24 @@
-bot_v6_code = """// ============================================================================
-// BOT2 - ASISTENTE HUMANO DE IMPRESIONES + EDITOR DE IMÁGENES Y COLLAGES
-// Versión blindada contra bloqueos, reinicios y fallos de envío de vista previa
+// ============================================================================
+// BOT2 - ASISTENTE HUMANO DE IMPRESIONES CON GEMINI AI (ESTABLE Y DIRECTO)
+// - Imagenes: Pregunta tamano (Completa, Media, Cuarto, Credencial) y escala el PDF
+// - Documentos (PDF/Office): Se salta la pregunta del tamano
+// - Copias: 1 por defecto sin preguntar (soporta pedir N copias o copias de pagina X)
+// - Impresoras: Bloqueo estricto (nunca cambia entre Color y B/N sin permiso)
 // ============================================================================
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { exec, execFile } = require('child_process');
 
-// --- PROTECCIÓN GLOBAL CONTRA CAÍDAS O REINICIOS INESPERADOS ---
+// --- PROTECCION GLOBAL CONTRA CAIDAS O REINICIOS INESPERADOS ---
 process.on('uncaughtException', (err) => {
-  console.error('⚠️ [ blindaje ] Excepción capturada (el bot sigue activo):', err.message);
+  console.error('⚠️ [ blindaje ] Excepcion capturada (el bot sigue activo):', err.message);
 });
 process.on('unhandledRejection', (reason) => {
   console.error('⚠️ [ blindaje ] Promesa rechazada capturada (el bot sigue activo):', reason);
 });
 
-// --- PARCHE AUTOMÁTICO PARA WHATSAPP-WEB.JS ---
+// --- PARCHE AUTOMATICO PARA WHATSAPP-WEB.JS ---
 function aplicarParcheWWebJS() {
   try {
     const msgPath = path.join(__dirname, 'node_modules/whatsapp-web.js/src/structures/Message.js');
@@ -44,170 +47,196 @@ function aplicarParcheWWebJS() {
 }
 aplicarParcheWWebJS();
 
-const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const pdf = require('pdf-page-counter');
 
-// ================= CONFIGURACIÓN DEL NEGOCIO (BOT2) =================
+// ================= CONFIGURACION DEL NEGOCIO (BOT2) =================
 const NOMBRE_BOT = 'Bot2';
-const NOMBRE_NEGOCIO = 'Jr Software / Papelería y Ciber';
+const NOMBRE_NEGOCIO = 'Jr Software / Papeleria y Ciber';
 const HORARIO = 'Lunes a Domingo de 8:00 AM a 9:00 PM';
 
-const IMPRESORA_BN_DEFAULT = 'M337x-387x-407x-Series'; // Samsung Láser (B/N)
-const IMPRESORA_COLOR_DEFAULT = 'Epson_Color';          // Futura Epson EcoTank (Color)
+const GEMINI_API_KEY_NATIVA = process.env.GEMINI_API_KEY || '';
+
+const IMPRESORA_BN_DEFAULT = 'M337x-387x-407x-Series'; // Samsung Laser (B/N)
+const IMPRESORA_COLOR_DEFAULT = 'Epson_Color';          // Epson EcoTank (Color)
 
 const PRECIO_BN = 2.00;         // Hoja en Blanco y Negro
-const PRECIO_COLOR_MIN = 3.00;  // Poquito color (<=12% cobertura)
-const PRECIO_COLOR_MED = 5.00;  // Media hoja de color (24%-48% cobertura)
-const PRECIO_COLOR_ALTO = 8.00; // Hoja completa con margen normal (65%-88% cobertura)
-const PRECIO_COLOR_MAX = 10.00; // Hoja 100% saturada sin márgenes (>88% cobertura)
+const PRECIO_COLOR_MIN = 3.00;  // Color minimo (<=10% cobertura)
+const PRECIO_COLOR_MED = 5.00;  // Media hoja de color (22%-42% cobertura)
+const PRECIO_COLOR_ALTO = 8.00; // Hoja completa con margen normal (60%-85% cobertura)
+const PRECIO_COLOR_MAX = 10.00; // Hoja 100% saturada sin margenes (>85% cobertura)
 // ====================================================================
 
 const RUTA_ARCHIVOS = path.join(__dirname, 'archivos');
 const DB_FILE = path.join(__dirname, 'ordenes.json');
+const VENTAS_FILE = path.join(__dirname, 'ventas.json');
 const CONFIG_FILE = path.join(__dirname, 'config.json');
-const PY_RENDER_SCRIPT = path.join(__dirname, 'render_collage.py');
+const PY_IMG_PDF_SCRIPT = path.join(__dirname, 'img_to_pdf.py');
 
 if (!fs.existsSync(RUTA_ARCHIVOS)) fs.mkdirSync(RUTA_ARCHIVOS, { recursive: true });
 
-// Crear script auxiliar en Python (PIL) para renderizar collages en 0.2s sin trabar Chromium
-const codigoPythonRender = `import sys, json
-from PIL import Image, ImageEnhance, ImageOps
+// Script en Python para acomodar imagenes en hoja Carta al tamano exacto pedido por el cliente
+const codigoPythonImgAPdf = [
+  'import sys, json',
+  'from PIL import Image, ImageOps, ImageEnhance',
+  '',
+  'def aplicar_filtro_escaner(im):',
+  '    gris = im.convert("L")',
+  '    gris = ImageOps.autocontrast(gris, cutoff=2)',
+  '    tabla = [255 if i > 195 else int((i / 195.0) * 210) for i in range(256)]',
+  '    limpia = gris.point(tabla)',
+  '    return ImageEnhance.Contrast(limpia.convert("RGB")).enhance(1.35)',
+  '',
+  'def main():',
+  '    data = json.loads(sys.stdin.read())',
+  '    img_paths = data["imagenes"]',
+  '    out_pdf = data["out_pdf"]',
+  '    tamano = data.get("tamano", "completa")',
+  '    escaner = data.get("escaner", False)',
+  '    paginas = []',
+  '    resample_mode = getattr(Image, "Resampling", Image).LANCZOS',
+  '    margin = 65',
+  '',
+  '    if len(img_paths) == 2 and tamano in ("credencial", "media"):',
+  '        W, H = 1275, 1650',
+  '        hoja = Image.new("RGB", (W, H), (255, 255, 255))',
+  '        y_offsets = [margin + 40, (H // 2) + 20]',
+  '        for idx, p in enumerate(img_paths):',
+  '            im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")',
+  '            if escaner:',
+  '                im = aplicar_filtro_escaner(im)',
+  '            if tamano == "credencial":',
+  '                max_w, max_h = (510, 325) if im.width >= im.height else (325, 510)',
+  '            else:',
+  '                max_w, max_h = W - 2 * margin, (H // 2) - margin - 40',
+  '            scale = min(max_w / float(im.width), max_h / float(im.height))',
+  '            nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))',
+  '            work = im.resize((nw, nh), resample_mode)',
+  '            px = (W - nw) // 2',
+  '            py = y_offsets[idx] + ((max_h - nh) // 2)',
+  '            hoja.paste(work, (px, py))',
+  '        paginas.append(hoja)',
+  '    else:',
+  '        for p in img_paths:',
+  '            im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")',
+  '            if escaner:',
+  '                im = aplicar_filtro_escaner(im)',
+  '            es_horiz = (tamano == "completa" and im.width > im.height * 1.15)',
+  '            W, H = (1650, 1275) if es_horiz else (1275, 1650)',
+  '            hoja = Image.new("RGB", (W, H), (255, 255, 255))',
+  '            avail_w, avail_h = W - 2 * margin, H - 2 * margin',
+  '',
+  '            if tamano == "credencial":',
+  '                max_w, max_h = (510, 325) if im.width >= im.height else (325, 510)',
+  '            elif tamano == "media":',
+  '                max_w, max_h = avail_w, avail_h // 2',
+  '            elif tamano == "cuarto":',
+  '                max_w, max_h = avail_w // 2, avail_h // 2',
+  '            else:',
+  '                max_w, max_h = avail_w, avail_h',
+  '',
+  '            scale = min(max_w / float(im.width), max_h / float(im.height))',
+  '            nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))',
+  '            work = im.resize((nw, nh), resample_mode)',
+  '',
+  '            if tamano in ("media", "credencial"):',
+  '                px = (W - nw) // 2',
+  '                py = margin + 40 + ((max_h - nh) // 2)',
+  '            elif tamano == "cuarto":',
+  '                px = margin + ((max_w - nw) // 2)',
+  '                py = margin + ((max_h - nh) // 2)',
+  '            else:',
+  '                px = margin + ((avail_w - nw) // 2)',
+  '                py = margin + ((avail_h - nh) // 2)',
+  '',
+  '            hoja.paste(work, (px, py))',
+  '            paginas.append(hoja)',
+  '',
+  '    if paginas:',
+  '        paginas[0].save(out_pdf, "PDF", resolution=150.0, save_all=True, append_images=paginas[1:])',
+  '        print("OK")',
+  '',
+  'if __name__ == "__main__":',
+  '    main()'
+].join('\n');
 
-def main():
-     data = json.loads(sys.stdin.read())
-     img_paths = data["imagenes"]
-     cfg = data["edicion"]
-     out_jpg = data["out_jpg"]
-     out_pdf = data["out_pdf"]
+try { fs.writeFileSync(PY_IMG_PDF_SCRIPT, codigoPythonImgAPdf, 'utf8'); } catch (e) {}
 
-     orient = cfg.get("orientacion", "vertical")
-     W, H = (1650, 1275) if orient == "horizontal" else (1275, 1650)
-     canvas_img = Image.new("RGB", (W, H), (255, 255, 255))
-     margin = 65
-     avail_w = W - 2 * margin
-     avail_h = H - 2 * margin
-
-     layout = cfg.get("layout", "auto")
-     imgs_loaded = [Image.open(p).convert("RGB") for p in img_paths]
-     if layout == "repetir_4" and len(imgs_loaded) == 1:
-         imgs_loaded = imgs_loaded * 4
-     elif layout == "repetir_2" and len(imgs_loaded) == 1:
-         imgs_loaded = imgs_loaded * 2
-
-     n = len(imgs_loaded)
-     if layout == "auto":
-         if n == 1: layout = "unica"
-         elif n == 2: layout = "2_vertical"
-         elif n <= 4: layout = "collage_2x2"
-         else: layout = "mosaico"
-
-     boxes = []
-     if layout == "esquinas":
-         bw, bh = int(avail_w * 0.41), int(avail_h * 0.41)
-         boxes = [
-             (margin, margin, bw, bh),
-             (W - margin - bw, margin, bw, bh),
-             (margin, H - margin - bh, bw, bh),
-             (W - margin - bw, H - margin - bh, bw, bh)
-         ]
-         while len(imgs_loaded) < 4:
-             imgs_loaded.append(imgs_loaded[len(imgs_loaded) - 1])
-     elif layout in ("collage_2x2", "repetir_4"):
-         gap = 32
-         bw, bh = (avail_w - gap) // 2, (avail_h - gap) // 2
-         boxes = [
-             (margin, margin, bw, bh),
-             (margin + bw + gap, margin, bw, bh),
-             (margin, margin + bh + gap, bw, bh),
-             (margin + bw + gap, margin + bh + gap, bw, bh)
-         ]
-     elif layout in ("2_vertical", "repetir_2"):
-         gap = 32
-         bw, bh = avail_w, (avail_h - gap) // 2
-         boxes = [(margin, margin, bw, bh), (margin, margin + bh + gap, bw, bh)]
-     elif layout == "2_horizontal":
-         gap = 32
-         bw, bh = (avail_w - gap) // 2, avail_h
-         boxes = [(margin, margin, bw, bh), (margin + bw + gap, margin, bw, bh)]
-     elif layout == "mosaico":
-         cols = 2 if n <= 6 else 3
-         rows = (n + cols - 1) // cols
-         gap = 22
-         bw = (avail_w - gap * (cols - 1)) // cols
-         bh = (avail_h - gap * (rows - 1)) // rows
-         for idx in range(n):
-             r, c = divmod(idx, cols)
-             boxes.append((margin + c * (bw + gap), margin + r * (bh + gap), bw, bh))
-     else:
-         boxes = [(margin, margin, avail_w, avail_h)]
-
-     escala = max(15.0, min(100.0, float(cfg.get("tamanoPct", 92)))) / 100.0
-     rot = int(cfg.get("rotacion", 0))
-     brillo = float(cfg.get("brillo", 100)) / 100.0
-     contraste = float(cfg.get("contraste", 100)) / 100.0
-     gris = bool(cfg.get("gris", False))
-
-     for im, (bx, by, bw, bh) in zip(imgs_loaded, boxes):
-         work = im.copy()
-         if rot:
-             work = work.rotate(-rot, expand=True)
-         if gris:
-             work = ImageOps.grayscale(work).convert("RGB")
-         if abs(brillo - 1.0) > 0.02:
-             work = ImageEnhance.Brightness(work).enhance(brillo)
-         if abs(contraste - 1.0) > 0.02:
-             work = ImageEnhance.Contrast(work).enhance(contraste)
-
-         tw = max(20, int(bw * escala))
-         th = max(20, int(bh * escala))
-         resample_mode = getattr(Image, "Resampling", Image).LANCZOS
-         work.thumbnail((tw, th), resample_mode)
-         px = bx + (bw - work.width) // 2
-         py = by + (bh - work.height) // 2
-         canvas_img.paste(work, (px, py))
-
-     canvas_img.save(out_jpg, "JPEG", quality=86)
-     canvas_img.save(out_pdf, "PDF", resolution=150.0)
-     print("OK")
-
-if __name__ == "__main__":
-    main()
-`;
-try { fs.writeFileSync(PY_RENDER_SCRIPT, codigoPythonRender, 'utf8'); } catch (e) {}
-
-let ordenes = {};
-if (fs.existsSync(DB_FILE)) {
-  try { ordenes = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) { ordenes = {}; }
+// --- ESCRITURA ATOMICA DE ARCHIVOS JSON ---
+function guardarJsonSeguro(rutaArchivo, datos) {
+  try {
+    const tempFile = rutaArchivo + '.tmp';
+    fs.writeFileSync(tempFile, JSON.stringify(datos, null, 2), 'utf8');
+    fs.renameSync(tempFile, rutaArchivo);
+  } catch (e) {
+    console.error('Error guardando ' + rutaArchivo + ':', e.message);
+  }
 }
-function guardarOrdenes() {
-  fs.writeFileSync(DB_FILE, JSON.stringify(ordenes, null, 2), 'utf8');
+
+function leerJsonSeguro(rutaArchivo, valorPorDefecto) {
+  if (!fs.existsSync(rutaArchivo)) return valorPorDefecto;
+  try {
+    return JSON.parse(fs.readFileSync(rutaArchivo, 'utf8'));
+  } catch (e) {
+    return valorPorDefecto;
+  }
 }
+
+let ordenes = leerJsonSeguro(DB_FILE, {});
+function guardarOrdenes() { guardarJsonSeguro(DB_FILE, ordenes); }
+
+let ventasDia = leerJsonSeguro(VENTAS_FILE, { fecha: '', pedidos: 0, hojasBN: 0, hojasColor: 0, totalCobrado: 0, historialReciente: {} });
+function guardarVentas() { guardarJsonSeguro(VENTAS_FILE, ventasDia); }
 
 let config = {
   grupoCaja: null,
-  geminiApiKey: process.env.GEMINI_API_KEY || 'YOUR_GEMINI_API_KEY',
+  geminiApiKey: GEMINI_API_KEY_NATIVA,
   impresoraBN: IMPRESORA_BN_DEFAULT,
   impresoraColor: IMPRESORA_COLOR_DEFAULT,
   colorDisponible: true
 };
+
 if (fs.existsSync(CONFIG_FILE)) {
-  try {
-    const cargado = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-    config = Object.assign(config, cargado);
-  } catch (e) {}
+  config = Object.assign(config, leerJsonSeguro(CONFIG_FILE, {}));
 }
-function guardarConfig() {
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+if (!config.geminiApiKey || !config.geminiApiKey.startsWith('AIzaSy')) {
+  config.geminiApiKey = GEMINI_API_KEY_NATIVA;
 }
+function guardarConfig() { guardarJsonSeguro(CONFIG_FILE, config); }
+guardarConfig();
 
 const sesiones = {};
-const preferenciasDiseno = {}; // Guarda si el cliente pidió "esquinas" o "collage" antes de mandar las fotos
 const historialChat = {};
-const colaAlbum = {};
+const colaImagenes = {};
 const idsProcesados = new Set();
 const mensajesPropios = new Set();
+let ultimoClienteMostrador = null;
+let modeloGeminiCache = null;
 const INICIO_BOT = Math.floor(Date.now() / 1000);
+
+setInterval(() => {
+  try {
+    const ahora = Date.now();
+    const archivosEnUso = new Set(Object.values(ordenes).map(o => o.archivo));
+    for (const o of Object.values(ordenes)) {
+      if (o && o.rutasOriginales) o.rutasOriginales.forEach(r => archivosEnUso.add(r));
+    }
+    for (const s of Object.values(sesiones)) {
+      if (s && s.archivo) archivosEnUso.add(s.archivo);
+      if (s && s.rutasOriginales) s.rutasOriginales.forEach(r => archivosEnUso.add(r));
+    }
+    for (const h of Object.values(ventasDia.historialReciente || {})) {
+      if (h && h.archivo) archivosEnUso.add(h.archivo);
+    }
+    for (const nombre of fs.readdirSync(RUTA_ARCHIVOS)) {
+      const rutaCompleta = path.join(RUTA_ARCHIVOS, nombre);
+      if (archivosEnUso.has(rutaCompleta)) continue;
+      const stat = fs.statSync(rutaCompleta);
+      if (ahora - stat.mtimeMs > 12 * 60 * 60 * 1000) fs.unlinkSync(rutaCompleta);
+    }
+  } catch (e) {}
+}, 60 * 60 * 1000);
 
 const client = new Client({
   authStrategy: new LocalAuth(),
@@ -217,30 +246,25 @@ const client = new Client({
   }
 });
 
-console.log(`⏳ Iniciando ${NOMBRE_BOT}: Abriendo Chromium y cargando sesión...`);
+console.log('⏳ Iniciando ' + NOMBRE_BOT + ': Abriendo Chromium y cargando sesion...');
 client.on('loading_screen', (p, m) => console.log('🔄 Cargando WhatsApp:', p + '% -', m));
-client.on('authenticated', () => console.log('🔐 Sesión autenticada correctamente.'));
-client.on('auth_failure', m => console.log('❌ Fallo de sesión:', m));
-
-client.on('qr', (qr) => {
-  console.log('\\n📱 Escanea este código QR con tu WhatsApp:\\n');
-  qrcode.generate(qr, { small: true });
-});
+client.on('authenticated', () => console.log('🔐 Sesion autenticada correctamente.'));
+client.on('auth_failure', m => console.log('❌ Fallo de sesion:', m));
+client.on('qr', (qr) => { qrcode.generate(qr, { small: true }); });
 
 client.on('ready', async () => {
   console.log('====================================================');
-  console.log(`✅ ${NOMBRE_BOT} CONECTADO Y LISTO (MODO HUMANO + EDITOR DE FOTOS)`);
+  console.log('✅ ' + NOMBRE_BOT + ' CONECTADO Y LISTO (MODO HUMANO CON GEMINI AI)');
   console.log('🖨️  Impresora B/N:', config.impresoraBN);
   console.log('🎨 Impresora Color:', config.impresoraColor);
   const testRes = await probarConexionGemini();
-  console.log('🧠 Estado Gemini API:', testRes.ok ? `Conectado (${testRes.modelo})` : `Usando Motor Humano Local (${testRes.error})`);
+  console.log('🧠 Estado Gemini API:', testRes.ok ? ('Conectado (' + testRes.modelo + ')') : ('Aviso (' + testRes.error + ')'));
   console.log('====================================================');
 });
 
-// Envío de texto seguro (con sendSeen: false para no trabar chats @lid)
 async function enviar(chatId, texto) {
   try {
-    const firmado = '\\u200B' + texto;
+    const firmado = '\u200B' + texto;
     mensajesPropios.add(firmado.trim());
     setTimeout(() => mensajesPropios.delete(firmado.trim()), 20000);
     const res = await client.sendMessage(chatId, firmado, { sendSeen: false });
@@ -250,49 +274,6 @@ async function enviar(chatId, texto) {
     console.error('Error al enviar mensaje de texto:', err.message);
     return null;
   }
-}
-
-// Envío de imagen de vista previa blindado con 3 métodos y timeout
-async function enviarVistaPrevia(chatId, rutaJpg, captionTexto) {
-  const firmado = '\\u200B' + captionTexto;
-  mensajesPropios.add(firmado.trim());
-  setTimeout(() => mensajesPropios.delete(firmado.trim()), 25000);
-
-  if (!rutaJpg || !fs.existsSync(rutaJpg)) {
-    return await enviar(chatId, captionTexto);
-  }
-
-  const media = MessageMedia.fromFilePath(rutaJpg);
-
-  // Intento 1: Imagen normal con vista previa en el chat
-  try {
-    console.log(`📤 Enviando imagen de vista previa a ${chatId}...`);
-    const res = await Promise.race([
-      client.sendMessage(chatId, media, { caption: firmado, sendSeen: false }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout enviando imagen')), 18000))
-    ]);
-    if (res && res.id && res.id.id) idsProcesados.add(res.id.id);
-    console.log('✅ Vista previa enviada con éxito.');
-    return res;
-  } catch (err1) {
-    console.log('⚠️ Aviso al enviar imagen normal, reintentando como documento:', err1.message);
-  }
-
-  // Intento 2: Enviar como documento adjunto si WhatsApp Web rechazó la compresión de imagen
-  try {
-    const res2 = await Promise.race([
-      client.sendMessage(chatId, media, { caption: firmado, sendMediaAsDocument: true, sendSeen: false }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout enviando doc')), 15000))
-    ]);
-    if (res2 && res2.id && res2.id.id) idsProcesados.add(res2.id.id);
-    console.log('✅ Vista previa enviada como documento.');
-    return res2;
-  } catch (err2) {
-    console.log('⚠️ Falló envío multimedia, enviando texto de respaldo:', err2.message);
-  }
-
-  // Intento 3: Nunca dejar al cliente sin respuesta
-  return await enviar(chatId, captionTexto);
 }
 
 // ============================================================================
@@ -322,7 +303,7 @@ async function descargarArchivoSeguro(msg) {
   const rawId = (msg.id && msg.id.id) || (rawData.id && rawData.id.id);
   if (msg.id && !msg.id._serialized) {
     const rem = (msg.id.remote && (msg.id.remote._serialized || msg.id.remote.$1)) || msg.id.remote;
-    msg.id._serialized = msg.id.$1 || `${msg.id.fromMe}_${rem}_${msg.id.id}`;
+    msg.id._serialized = msg.id.$1 || (msg.id.fromMe + '_' + rem + '_' + msg.id.id);
   }
   const serializedId = msg.id ? msg.id._serialized : '';
 
@@ -344,7 +325,6 @@ async function descargarArchivoSeguro(msg) {
         m = store.getModelsArray().find(x => x?.id?.id === rId || x?.id?.$1 === sId || x?.id?._serialized === sId);
       }
       if (!m) return null;
-      if (m.id && !m.id._serialized) m.id._serialized = m.id.$1 || sId;
       return {
         directPath: m.directPath || m.mediaData?.directPath || m._data?.directPath,
         mediaKey: m.mediaKey || m.mediaData?.mediaKey || m._data?.mediaKey,
@@ -366,7 +346,7 @@ async function descargarArchivoSeguro(msg) {
 
   if (meta.directPath && meta.mediaKey) {
     try {
-      const url = `https://mmg.whatsapp.net${meta.directPath}`;
+      const url = 'https://mmg.whatsapp.net' + meta.directPath;
       const res = await fetch(url, { headers: { 'User-Agent': 'WhatsApp/2.24.10.72 A' } });
       if (res.ok) {
         const arrBuf = await res.arrayBuffer();
@@ -388,74 +368,40 @@ async function descargarArchivoSeguro(msg) {
     }
   } catch (e2) {}
 
-  try {
-    const mediaBlobData = await client.pupPage.evaluate(async (sId, rId) => {
-      const store = window.Store?.Msg;
-      if (!store) return null;
-      let m = store.get(sId);
-      if (!m && store.getModelsArray) {
-        m = store.getModelsArray().find(x => x?.id?.id === rId || x?.id?.$1 === sId || x?.id?._serialized === sId);
-      }
-      if (!m) return null;
-      try {
-        if (m.downloadMedia) await m.downloadMedia({ downloadEvenIfExpensive: true, rmrReason: 1 });
-      } catch (e) {}
-      const mb = m.mediaData?.mediaBlob;
-      if (mb) {
-        const realBlob = mb._blob || (mb.forceToBlob ? await mb.forceToBlob() : mb);
-        if (realBlob instanceof Blob) {
-          return await new Promise((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve({
-              mimetype: m.mimetype || 'application/octet-stream',
-              data: reader.result.split(',')[1],
-              filename: m.filename || 'archivo'
-            });
-            reader.onerror = () => resolve(null);
-            reader.readAsDataURL(realBlob);
-          });
-        }
-      }
-      return null;
-    }, serializedId, rawId);
-    if (mediaBlobData && mediaBlobData.data) return mediaBlobData;
-  } catch (e3) {}
-
   if (meta.bodyBase64 && (meta.type === 'image' || (meta.mimetype && meta.mimetype.includes('image')))) {
-    const cleanB64 = meta.bodyBase64.replace(/^data:image\\/\\w+;base64,/, '');
+    const cleanB64 = meta.bodyBase64.replace(/^data:image\/\w+;base64,/, '');
     return {
       mimetype: meta.mimetype || 'image/jpeg',
       data: cleanB64,
       filename: meta.filename || 'foto.jpg'
     };
   }
-
   return null;
 }
 
 // ============================================================================
-// GENERADOR DE PDF NATIVO EN NODE.JS (EMPAQUETA UN JPEG EN PDF CARTA EN 1 MS)
+// CONVERSION Y ESCALADO DE IMAGENES EN HOJA CARTA + MODO ESCANER
 // ============================================================================
 function crearPdfDesdeJpgBuffer(jpegBuffer, widthPx, heightPx, esHorizontal) {
   const pageW = esHorizontal ? 792 : 612;
   const pageH = esHorizontal ? 612 : 792;
-  const contentStr = `q\\n${pageW} 0 0 ${pageH} 0 0 cm\\n/Im0 Do\\nQ\\n`;
+  const contentStr = 'q\n' + pageW + ' 0 0 ' + pageH + ' 0 0 cm\n/Im0 Do\nQ\n';
   const contentBuf = Buffer.from(contentStr, 'ascii');
 
-  const obj1 = Buffer.from('1 0 obj\\n<< /Type /Catalog /Pages 2 0 R >>\\nendobj\\n', 'ascii');
-  const obj2 = Buffer.from('2 0 obj\\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\\nendobj\\n', 'ascii');
-  const obj3 = Buffer.from(`3 0 obj\\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\\nendobj\\n`, 'ascii');
-  const obj4Head = Buffer.from(`4 0 obj\\n<< /Type /XObject /Subtype /Image /Width ${widthPx} /Height ${heightPx} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBuffer.length} >>\\nstream\\n`, 'ascii');
-  const obj4Foot = Buffer.from('\\nendstream\\nendobj\\n', 'ascii');
+  const obj1 = Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'ascii');
+  const obj2 = Buffer.from('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n', 'ascii');
+  const obj3 = Buffer.from('3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pageW + ' ' + pageH + '] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n', 'ascii');
+  const obj4Head = Buffer.from('4 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + widthPx + ' /Height ' + heightPx + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + jpegBuffer.length + ' >>\nstream\n', 'ascii');
+  const obj4Foot = Buffer.from('\nendstream\nendobj\n', 'ascii');
   const obj4 = Buffer.concat([obj4Head, jpegBuffer, obj4Foot]);
   const obj5 = Buffer.concat([
-    Buffer.from(`5 0 obj\\n<< /Length ${contentBuf.length} >>\\nstream\\n`, 'ascii'),
+    Buffer.from('5 0 obj\n<< /Length ' + contentBuf.length + ' >>\nstream\n', 'ascii'),
     contentBuf,
-    Buffer.from('\\nendstream\\nendobj\\n', 'ascii')
+    Buffer.from('\nendstream\nendobj\n', 'ascii')
   ]);
 
   const objs = [obj1, obj2, obj3, obj4, obj5];
-  const header = Buffer.from('%PDF-1.4\\n%\\xFF\\xFF\\xFF\\xFF\\n', 'binary');
+  const header = Buffer.from('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n', 'binary');
   const chunks = [header];
   const offsets = [];
   let currentOffset = header.length;
@@ -467,196 +413,82 @@ function crearPdfDesdeJpgBuffer(jpegBuffer, widthPx, heightPx, esHorizontal) {
   }
 
   const xrefStart = currentOffset;
-  let xref = `xref\\n0 ${objs.length + 1}\\n0000000000 65535 f \\n`;
+  let xref = 'xref\n0 ' + (objs.length + 1) + '\n0000000000 65535 f \n';
   for (const off of offsets) {
-    xref += `${String(off).padStart(10, '0')} 00000 n \\n`;
+    xref += String(off).padStart(10, '0') + ' 00000 n \n';
   }
-  xref += `trailer\\n<< /Size ${objs.length + 1} /Root 1 0 R >>\\nstartxref\\n${xrefStart}\\n%%EOF\\n`;
+  xref += 'trailer\n<< /Size ' + (objs.length + 1) + ' /Root 1 0 R >>\nstartxref\n' + xrefStart + '\n%%EOF\n';
   chunks.push(Buffer.from(xref, 'ascii'));
-
   return Buffer.concat(chunks);
 }
 
-// ============================================================================
-// MOTOR DOBLE DE EDICIÓN Y COLLAGES (PYTHON PIL PRIMARIO + CANVAS RESPALDO)
-// ============================================================================
-function crearEdicionPorDefecto() {
-  return {
-    layout: 'auto',          // 'auto', 'esquinas', 'collage_2x2', '2_vertical', '2_horizontal', 'repetir_4', 'repetir_2', 'unica'
-    orientacion: 'vertical', // 'vertical' | 'horizontal'
-    tamanoPct: 92,           // 15 a 100
-    rotacion: 0,             // 0, 90, 180, 270
-    brillo: 100,             // 50 a 160
-    contraste: 100,          // 50 a 160
-    gris: false
-  };
-}
-
-function renderizarConPython(rutasImagenes, edicion, rutaPreviaJpg, rutaPdf) {
+function convertirImagenesAPdfSimple(rutasImagenes, rutaPdfSalida, tamano = 'completa', escaner = false) {
   return new Promise((resolve) => {
-    const proc = execFile('python3', [PY_RENDER_SCRIPT], { timeout: 15000 }, (err, stdout) => {
-      if (err || !stdout.includes('OK') || !fs.existsSync(rutaPreviaJpg) || !fs.existsSync(rutaPdf)) {
+    const proc = execFile('python3', [PY_IMG_PDF_SCRIPT], { timeout: 15000 }, (err, stdout) => {
+      if (!err && stdout.includes('OK') && fs.existsSync(rutaPdfSalida)) {
+        return resolve(true);
+      }
+      try {
+        const jpgBuf = fs.readFileSync(rutasImagenes[0]);
+        const pdfBuf = crearPdfDesdeJpgBuffer(jpgBuf, 1275, 1650, false);
+        fs.writeFileSync(rutaPdfSalida, pdfBuf);
+        return resolve(true);
+      } catch (e) {
         return resolve(false);
       }
-      resolve(true);
     });
-    const payload = JSON.stringify({
+    proc.stdin.write(JSON.stringify({
       imagenes: rutasImagenes,
-      edicion: edicion,
-      out_jpg: rutaPreviaJpg,
-      out_pdf: rutaPdf
-    });
-    proc.stdin.write(payload);
+      out_pdf: rutaPdfSalida,
+      tamano,
+      escaner: !!escaner
+    }));
     proc.stdin.end();
   });
 }
 
-async function renderizarImagenesConVistaPrevia(rutasImagenes, edicion, idBase) {
-  if (!rutasImagenes || rutasImagenes.length === 0) return { ok: false };
+function detectarTamanoImagen(texto) {
+  const t = (texto || '').toLowerCase().trim();
+  if (/(credencial|\bine\b|\bife\b|identificaci[oó]n|licencia|tarjeta)/.test(t)) return 'credencial';
+  if (/(cuarto de hoja|un cuarto|1\/4|cuarto|chica|peque[ñn]a|chiquita)/.test(t)) return 'cuarto';
+  if (/(media hoja|mitad de hoja|a la mitad|media p[aá]gina|\bmedia\b|\bmitad\b|mediana|1\/2)/.test(t)) return 'media';
+  if (/(hoja completa|toda la hoja|toda la p[aá]gina|\bcompleta\b|tama[ñn]o carta|carta completa|\bgrande\b|tama[ñn]o normal)/.test(t)) return 'completa';
+  return null;
+}
 
-  const cfg = Object.assign(crearEdicionPorDefecto(), edicion || {});
-  const rutaPdf = path.join(RUTA_ARCHIVOS, `temp_${idBase}.pdf`);
-  const rutaPreviaJpg = path.join(RUTA_ARCHIVOS, `previa_${idBase}.jpg`);
+const NOMBRES_TAMANO = {
+  completa: 'Hoja completa',
+  media: 'Media hoja',
+  cuarto: 'Un cuarto de hoja',
+  credencial: 'Tamaño credencial'
+};
 
-  // MOTOR 1: Python3 + Pillow (tarda 0.2 segundos y no usa Chromium)
-  const okPy = await renderizarConPython(rutasImagenes, cfg, rutaPreviaJpg, rutaPdf);
-  if (okPy) {
-    console.log('🎨 Diseño generado en 0.2s con Motor Python PIL.');
-    return { ok: true, rutaPdf, rutaPreviaJpg };
-  }
+async function redimensionarImagenSesion(sesion, nuevoTamano, activarEscaner = null) {
+  if (!sesion || !sesion.esImagen || !sesion.rutasOriginales || !sesion.rutasOriginales.length) return false;
+  if (typeof activarEscaner === 'boolean') sesion.modoEscaner = activarEscaner;
+  const tamFinal = nuevoTamano || sesion.tamano || 'completa';
 
-  // MOTOR 2 (Respaldo): HTML local con archivos file:// + Conversor PDF Nativo Node.js
-  let page = null;
-  const rutaHtmlTemp = path.join(RUTA_ARCHIVOS, `layout_${idBase}.html`);
-  try {
-    const esHorizontal = cfg.orientacion === 'horizontal';
-    const widthPx = esHorizontal ? 1056 : 816;
-    const heightPx = esHorizontal ? 816 : 1056;
+  const ok = await convertirImagenesAPdfSimple(
+    sesion.rutasOriginales,
+    sesion.archivo,
+    tamFinal,
+    !!sesion.modoEscaner
+  );
+  if (!ok) return false;
 
-    let imgs = rutasImagenes.slice();
-    if (cfg.layout === 'repetir_4' && imgs.length === 1) imgs = [imgs[0], imgs[0], imgs[0], imgs[0]];
-    else if (cfg.layout === 'repetir_2' && imgs.length === 1) imgs = [imgs[0], imgs[0]];
-
-    const n = imgs.length;
-    let layoutElegido = cfg.layout;
-    if (layoutElegido === 'auto') {
-      if (n === 1) layoutElegido = 'unica';
-      else if (n === 2) layoutElegido = '2_vertical';
-      else if (n <= 4) layoutElegido = 'collage_2x2';
-      else layoutElegido = 'mosaico';
-    }
-
-    const filtroCss = `brightness(${cfg.brillo}%) contrast(${cfg.contraste}%) grayscale(${cfg.gris ? 100 : 0}%)`;
-    const rotCss = cfg.rotacion ? `transform: rotate(${cfg.rotacion}deg);` : '';
-    const escala = Math.max(15, Math.min(100, cfg.tamanoPct || 92));
-
-    let gridCss = '';
-    let itemsList = imgs;
-    if (layoutElegido === 'esquinas') {
-      gridCss = 'display:grid; grid-template-columns:41% 41%; grid-template-rows:41% 41%; justify-content:space-between; align-content:space-between;';
-      itemsList = [imgs[0], imgs[1] || imgs[0], imgs[2] || imgs[0], imgs[3] || imgs[0]];
-    } else if (layoutElegido === 'collage_2x2' || layoutElegido === 'repetir_4') {
-      gridCss = 'display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:16px;';
-      itemsList = imgs.slice(0, 4);
-    } else if (layoutElegido === '2_vertical' || layoutElegido === 'repetir_2') {
-      gridCss = 'display:grid; grid-template-columns:1fr; grid-template-rows:1fr 1fr; gap:16px;';
-      itemsList = imgs.slice(0, 2);
-    } else if (layoutElegido === '2_horizontal') {
-      gridCss = 'display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr; gap:16px;';
-      itemsList = imgs.slice(0, 2);
-    } else {
-      gridCss = 'display:grid; grid-template-columns:1fr; grid-template-rows:1fr;';
-      itemsList = [imgs[0]];
-    }
-
-    const celdasHtml = itemsList.map(rutaArchivo => {
-      const fileUrl = 'file://' + rutaArchivo.replace(/\\\\/g, '/');
-      return `<div class="celda"><img src="${fileUrl}" style="max-width:${escala}%; max-height:${escala}%; object-fit:contain; filter:${filtroCss}; ${rotCss}" /></div>`;
-    }).join('');
-
-    const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><style>
-      * { box-sizing: border-box; margin: 0; padding: 0; }
-      html, body { width: ${widthPx}px; height: ${heightPx}px; background: #fff; overflow: hidden; }
-      .hoja { width: ${widthPx}px; height: ${heightPx}px; padding: 36px; ${gridCss} }
-      .celda { width: 100%; height: 100%; min-width: 0; min-height: 0; display: flex; justify-content: center; align-items: center; overflow: hidden; }
-    </style></head><body><div class="hoja">${celdasHtml}</div></body></html>`;
-
-    fs.writeFileSync(rutaHtmlTemp, html, 'utf8');
-    const browser = client.pupBrowser || (client.pupPage && client.pupPage.browser());
-    page = await browser.newPage();
-    await page.setViewport({ width: widthPx, height: heightPx, deviceScaleFactor: 1 });
-    await page.goto('file://' + rutaHtmlTemp, { waitUntil: 'load', timeout: 12000 });
-    const jpgBuf = await page.screenshot({ path: rutaPreviaJpg, type: 'jpeg', quality: 86 });
-    await page.close();
-    try { fs.unlinkSync(rutaHtmlTemp); } catch (e) {}
-
-    const pdfBuf = crearPdfDesdeJpgBuffer(jpgBuf, widthPx, heightPx, esHorizontal);
-    fs.writeFileSync(rutaPdf, pdfBuf);
-    console.log('🎨 Diseño generado con Motor Local File + PDF Nativo.');
-    return { ok: true, rutaPdf, rutaPreviaJpg };
-  } catch (err) {
-    if (page) { try { await page.close(); } catch (e) {} }
-    try { if (fs.existsSync(rutaHtmlTemp)) fs.unlinkSync(rutaHtmlTemp); } catch (e) {}
-    console.error('Error en renderizarImagenesConVistaPrevia:', err.message);
-    return { ok: false };
-  }
+  const tinta = await analizarTintaPDF(sesion.archivo, sesion.rutasOriginales.length);
+  sesion.tamano = tamFinal;
+  sesion.paginas = tinta.paginas;
+  sesion.paginasTotalesArchivo = tinta.paginas;
+  sesion.detallesPorPagina = tinta.detallesPorPagina;
+  sesion.costoBN = tinta.totalBNPorJuego;
+  sesion.costoColor = tinta.totalColorPorJuego;
+  sesion.resumenColor = tinta.resumenNiveles;
+  return true;
 }
 
 // ============================================================================
-// DETECTOR DE INSTRUCCIONES DE EDICIÓN DE FOTOS Y COLLAGE
-// ============================================================================
-function detectarCambiosEdicionLocal(texto, edicionActual) {
-  const t = texto.toLowerCase();
-  const ed = Object.assign(crearEdicionPorDefecto(), edicionActual || {});
-  let huboCambio = false;
-
-  if (/(esquina|4 esquinas|cada esquina)/.test(t)) { ed.layout = 'esquinas'; huboCambio = true; }
-  else if (/(collage|cuadricula|cuadrícula|2x2|4 en 1|cuatro en una|4 en una|junta|juntalas|júntalas|acomoda|acomodalas|acomódalas|diseño|vista previa)/.test(t)) {
-    if (ed.layout === 'auto') ed.layout = 'collage_2x2';
-    huboCambio = true;
-  }
-  else if (/(repite 4|4 veces|cuatro veces|4 iguales)/.test(t)) { ed.layout = 'repetir_4'; huboCambio = true; }
-  else if (/(repite 2|2 veces|dos veces|2 iguales|mitad y mitad)/.test(t)) { ed.layout = 'repetir_2'; huboCambio = true; }
-  else if (/(lado a lado|izquierda y derecha)/.test(t)) { ed.layout = '2_horizontal'; huboCambio = true; }
-  else if (/(arriba y abajo)/.test(t)) { ed.layout = '2_vertical'; huboCambio = true; }
-
-  if (/(horizontal|acostada|paisaje)/.test(t)) { ed.orientacion = 'horizontal'; huboCambio = true; }
-  else if (/(vertical|parada)/.test(t)) { ed.orientacion = 'vertical'; huboCambio = true; }
-
-  if (/(gira|girar|rota|rotar|chueca|voltea|voltear)/.test(t)) {
-    if (/180/.test(t)) ed.rotacion = (ed.rotacion + 180) % 360;
-    else ed.rotacion = (ed.rotacion + 90) % 360;
-    huboCambio = true;
-  }
-
-  if (/(mas chica|más chica|mas pequeña|más pequeña|pequeña|chiquita|mitad de hoja|media hoja)/.test(t)) {
-    ed.tamanoPct = 50; huboCambio = true;
-  } else if (/(mas grande|más grande|toda la hoja|hoja completa|grande)/.test(t)) {
-    ed.tamanoPct = 96; huboCambio = true;
-  } else if (/(mediana|75%)/.test(t)) {
-    ed.tamanoPct = 75; huboCambio = true;
-  }
-
-  if (/(mas brillo|más brillo|mas clara|más clara|clarita|aclarar)/.test(t)) {
-    ed.brillo = Math.min(160, ed.brillo + 20); huboCambio = true;
-  } else if (/(menos brillo|mas oscura|más oscura|oscurecer)/.test(t)) {
-    ed.brillo = Math.max(50, ed.brillo - 20); huboCambio = true;
-  }
-
-  if (/(mas contraste|más contraste|mas marcada|más marcada)/.test(t)) {
-    ed.contraste = Math.min(160, ed.contraste + 25); huboCambio = true;
-  }
-
-  if (/(normal|original|restaurar|sin filtro)/.test(t)) {
-    ed.brillo = 100; ed.contraste = 100; ed.rotacion = 0; ed.tamanoPct = 92; ed.gris = false;
-    huboCambio = true;
-  }
-
-  return { edicion: ed, huboCambio };
-}
-
-// ============================================================================
-// CONVERSIÓN DE OFFICE Y MEDIDOR DE TINTA A COLOR ($3 a $10 MXN)
+// CONVERSION DE DOCUMENTOS OFFICE Y MEDIDOR DE TINTA A COLOR ($3 a $10 MXN)
 // ============================================================================
 function detectarTipoArchivo(mimetype, filename) {
   const mime = (mimetype || '').toLowerCase();
@@ -664,16 +496,16 @@ function detectarTipoArchivo(mimetype, filename) {
 
   if (mime.includes('pdf') || ext === '.pdf') return { categoria: 'pdf', ext: '.pdf', etiqueta: 'PDF' };
   if (mime.includes('image') || ['.jpg', '.jpeg', '.png', '.webp', '.bmp'].includes(ext)) {
-    return { categoria: 'imagen', ext: '.jpg', etiqueta: 'foto' };
+    return { categoria: 'imagen', ext: '.jpg', etiqueta: 'imagen' };
   }
   if (mime.includes('word') || mime.includes('officedocument.wordprocessingml') || ['.doc', '.docx', '.odt', '.rtf'].includes(ext)) {
-    return { categoria: 'office', ext: ext || '.docx', etiqueta: 'Word' };
+    return { categoria: 'office', ext: ext || '.docx', etiqueta: 'documento de Word' };
   }
   if (mime.includes('presentation') || mime.includes('powerpoint') || ['.ppt', '.pptx', '.odp'].includes(ext)) {
-    return { categoria: 'office', ext: ext || '.pptx', etiqueta: 'PowerPoint' };
+    return { categoria: 'office', ext: ext || '.pptx', etiqueta: 'presentacion de PowerPoint' };
   }
   if (mime.includes('spreadsheet') || mime.includes('excel') || ['.xls', '.xlsx', '.ods', '.csv'].includes(ext)) {
-    return { categoria: 'office', ext: ext || '.xlsx', etiqueta: 'Excel' };
+    return { categoria: 'office', ext: ext || '.xlsx', etiqueta: 'hoja de Excel' };
   }
   if (mime.includes('text/plain') || ext === '.txt') {
     return { categoria: 'office', ext: '.txt', etiqueta: 'archivo de texto' };
@@ -683,11 +515,11 @@ function detectarTipoArchivo(mimetype, filename) {
 
 function convertirOfficeAPdf(rutaOrigen, directorioSalida) {
   return new Promise((resolve) => {
-    const cmd = `libreoffice --headless --convert-to pdf --outdir "${directorioSalida}" "${rutaOrigen}"`;
+    const cmd = 'libreoffice --headless --convert-to pdf --outdir "' + directorioSalida + '" "' + rutaOrigen + '"';
     exec(cmd, { timeout: 45000 }, (err) => {
       if (err) return resolve(null);
       const baseName = path.basename(rutaOrigen, path.extname(rutaOrigen));
-      const esperado = path.join(directorioSalida, `${baseName}.pdf`);
+      const esperado = path.join(directorioSalida, baseName + '.pdf');
       resolve(fs.existsSync(esperado) ? esperado : null);
     });
   });
@@ -695,11 +527,11 @@ function convertirOfficeAPdf(rutaOrigen, directorioSalida) {
 
 function calcularPrecioPorCoberturaDeColor(porcentajeColor) {
   if (porcentajeColor < 0.25) return { precio: PRECIO_BN, nivel: 'B/N' };
-  if (porcentajeColor <= 12.0) return { precio: PRECIO_COLOR_MIN, nivel: 'Color mínimo' };
-  if (porcentajeColor <= 24.0) return { precio: 4.00, nivel: 'Color ligero' };
-  if (porcentajeColor <= 48.0) return { precio: PRECIO_COLOR_MED, nivel: 'Medio color' };
-  if (porcentajeColor <= 65.0) return { precio: 6.50, nivel: 'Color medio-alto' };
-  if (porcentajeColor <= 88.0) return { precio: PRECIO_COLOR_ALTO, nivel: 'Hoja completa' };
+  if (porcentajeColor <= 10.0) return { precio: PRECIO_COLOR_MIN, nivel: 'Color minimo' };
+  if (porcentajeColor <= 22.0) return { precio: 4.00, nivel: 'Color ligero' };
+  if (porcentajeColor <= 42.0) return { precio: PRECIO_COLOR_MED, nivel: 'Media hoja color' };
+  if (porcentajeColor <= 60.0) return { precio: 6.50, nivel: 'Color medio-alto' };
+  if (porcentajeColor <= 85.0) return { precio: PRECIO_COLOR_ALTO, nivel: 'Hoja completa' };
   return { precio: PRECIO_COLOR_MAX, nivel: 'Color 100% lleno' };
 }
 
@@ -713,10 +545,11 @@ function analizarTintaPDF(rutaPdf, numPaginasFallback = 1) {
         if (err || !stdout || stdout.length < 20) {
           return resolve({
             paginas: numPaginasFallback,
+            detallesPorPagina: Array.from({ length: numPaginasFallback }, () => ({ precioColor: PRECIO_COLOR_MED, pctColor: 35.0, nivel: 'Media hoja color' })),
             totalColorPorJuego: numPaginasFallback * PRECIO_COLOR_MED,
             totalBNPorJuego: numPaginasFallback * PRECIO_BN,
             promedioColorPct: 35.0,
-            resumenNiveles: `$${PRECIO_COLOR_MED.toFixed(2)} por hoja`
+            resumenNiveles: '$' + PRECIO_COLOR_MED.toFixed(2) + ' por hoja'
           });
         }
 
@@ -729,49 +562,49 @@ function analizarTintaPDF(rutaPdf, numPaginasFallback = 1) {
           let pos = line1End + 1;
           while (stdout[pos] === 0x23) pos = stdout.indexOf(0x0A, pos) + 1;
           let line2End = stdout.indexOf(0x0A, pos);
-          const dims = stdout.subarray(pos, line2End).toString('ascii').trim().split(/\\s+/);
+          const dims = stdout.subarray(pos, line2End).toString('ascii').trim().split(/\s+/);
           const w = parseInt(dims[0], 10), h = parseInt(dims[1], 10);
           let line3End = stdout.indexOf(0x0A, line2End + 1);
           let pixelStart = line3End + 1;
           let pixelBytes = w * h * 3;
           if (pixelStart + pixelBytes > stdout.length) break;
 
-          let colorWeighted = 0;
+          let colorPixels = 0;
           const totalPx = w * h;
           for (let p = pixelStart; p < pixelStart + pixelBytes; p += 3) {
             const r = stdout[p], g = stdout[p + 1], b = stdout[p + 2];
             if (r > 242 && g > 242 && b > 242) continue;
             const maxC = Math.max(r, g, b), minC = Math.min(r, g, b);
-            if (maxC - minC > 18) {
-              colorWeighted += (0.65 + 0.35 * ((255 - minC) / 255));
-            }
+            if (maxC - minC > 15) colorPixels += 1.0;
           }
 
-          const pctColor = Math.min(100, (colorWeighted / totalPx) * 100);
+          const pctColor = Math.min(100, (colorPixels / totalPx) * 100);
           const infoPrecio = calcularPrecioPorCoberturaDeColor(pctColor);
-          detalles.push({ pctColor: Number(pctColor.toFixed(1)), precio: infoPrecio.precio, nivel: infoPrecio.nivel });
+          detalles.push({ pctColor: Number(pctColor.toFixed(1)), precioColor: infoPrecio.precio, nivel: infoPrecio.nivel });
           idx = pixelStart + pixelBytes;
         }
 
         if (!detalles.length) {
           return resolve({
             paginas: numPaginasFallback,
+            detallesPorPagina: Array.from({ length: numPaginasFallback }, () => ({ precioColor: PRECIO_COLOR_MED, pctColor: 35.0, nivel: 'Media hoja color' })),
             totalColorPorJuego: numPaginasFallback * PRECIO_COLOR_MED,
             totalBNPorJuego: numPaginasFallback * PRECIO_BN,
             promedioColorPct: 35.0,
-            resumenNiveles: `$${PRECIO_COLOR_MED.toFixed(2)} c/u`
+            resumenNiveles: '$' + PRECIO_COLOR_MED.toFixed(2) + ' c/u'
           });
         }
 
         const pags = detalles.length;
-        const sumaColor = detalles.reduce((a, d) => a + d.precio, 0);
+        const sumaColor = detalles.reduce((a, d) => a + d.precioColor, 0);
         const promPct = detalles.reduce((a, d) => a + d.pctColor, 0) / pags;
         const resumenNiveles = pags === 1
-          ? `${detalles[0].nivel} (${detalles[0].pctColor}% tinta)`
-          : `${promPct.toFixed(0)}% tinta prom.`;
+          ? (detalles[0].nivel + ' (' + detalles[0].pctColor + '% tinta)')
+          : (promPct.toFixed(0) + '% tinta prom.');
 
         resolve({
           paginas: pags,
+          detallesPorPagina: detalles,
           totalColorPorJuego: sumaColor,
           totalBNPorJuego: pags * PRECIO_BN,
           promedioColorPct: Number(promPct.toFixed(1)),
@@ -782,23 +615,58 @@ function analizarTintaPDF(rutaPdf, numPaginasFallback = 1) {
   });
 }
 
+function aplicarRangoPaginasASesion(sesion, rangoStr) {
+  if (!sesion || !rangoStr) return false;
+  const limpio = rangoStr.replace(/\s+/g, '');
+  if (!/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(limpio)) return false;
+
+  const paginasSeleccionadas = new Set();
+  for (const p of limpio.split(',')) {
+    if (p.includes('-')) {
+      const [ini, fin] = p.split('-').map(n => parseInt(n, 10));
+      const a = Math.max(1, Math.min(ini, fin));
+      const b = Math.min(sesion.paginasTotalesArchivo || sesion.paginas, Math.max(ini, fin));
+      for (let i = a; i <= b; i++) paginasSeleccionadas.add(i);
+    } else {
+      const num = parseInt(p, 10);
+      if (num >= 1 && num <= (sesion.paginasTotalesArchivo || sesion.paginas)) paginasSeleccionadas.add(num);
+    }
+  }
+  if (paginasSeleccionadas.size === 0) return false;
+
+  sesion.rangoPaginas = limpio;
+  sesion.paginas = paginasSeleccionadas.size;
+  sesion.costoBN = sesion.paginas * PRECIO_BN;
+
+  if (sesion.detallesPorPagina && sesion.detallesPorPagina.length) {
+    let sumaCol = 0;
+    for (const numPag of paginasSeleccionadas) {
+      const det = sesion.detallesPorPagina[numPag - 1];
+      sumaCol += det ? det.precioColor : PRECIO_COLOR_MED;
+    }
+    sesion.costoColor = sumaCol;
+  } else {
+    sesion.costoColor = sesion.paginas * PRECIO_COLOR_MED;
+  }
+  return true;
+}
+
 // ============================================================================
-// CONEXIÓN A GEMINI AI + MOTOR HUMANO LOCAL
+// CONEXION A GEMINI AI + DETECCION DE COPIAS Y PAGINAS OPCIONALES
 // ============================================================================
 function obtenerFechaHoraActual() {
   const ahora = new Date();
-  const opcionesFecha = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'America/Mazatlan' };
-  const opcionesHora = { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'America/Mazatlan' };
   return {
-    fecha: ahora.toLocaleDateString('es-MX', opcionesFecha),
-    hora: ahora.toLocaleTimeString('es-MX', opcionesHora)
+    fecha: ahora.toLocaleDateString('es-MX', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'America/Mazatlan' }),
+    hora: ahora.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'America/Mazatlan' }),
+    fechaCorta: ahora.toLocaleDateString('es-MX', { timeZone: 'America/Mazatlan' })
   };
 }
 
 function extraerJsonDeTexto(texto) {
   if (!texto) return null;
   try { return JSON.parse(texto); } catch (e) {}
-  const match = texto.match(/\\{[\\s\\S]*\\}/);
+  const match = texto.match(/\{[\s\S]*\}/);
   if (match) {
     try { return JSON.parse(match[0]); } catch (e2) {}
   }
@@ -806,233 +674,426 @@ function extraerJsonDeTexto(texto) {
 }
 
 async function llamarEndpointGemini(apiKey, promptCompleto) {
-  const esVertex = apiKey.startsWith('AQ.');
-  const modelos = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.0-flash-001', 'gemini-1.5-flash'];
-  let ultimoError = '';
+  const clave = (apiKey || GEMINI_API_KEY_NATIVA).trim();
+  const candidatos = modeloGeminiCache
+    ? [modeloGeminiCache, 'gemini-3.0-flash', 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash']
+    : ['gemini-3.0-flash', 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+  const modelos = [...new Set(candidatos)];
+  let primerError = '';
 
-  for (const mod of modelos) {
-    const endpoints = esVertex
-      ? [
-          `https://aiplatform.googleapis.com/v1/publishers/google/models/${mod}:generateContent?key=${apiKey}`,
-          `https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${apiKey}`
-        ]
-      : [
-          `https://generativelanguage.googleapis.com/v1beta/models/${mod}:generateContent?key=${apiKey}`
-        ];
+  for (let i = 0; i < modelos.length; i++) {
+    const mod = modelos[i];
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + mod + ':generateContent?key=' + clave;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: promptCompleto }] }],
+          generationConfig: { temperature: 0.3, responseMimeType: 'application/json' }
+        })
+      });
 
-    for (const url of endpoints) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: promptCompleto }] }],
-            generationConfig: { temperature: 0.3 }
-          })
-        });
-
-        if (!res.ok) {
-          const errTxt = await res.text();
-          ultimoError = `HTTP ${res.status}`;
-          continue;
-        }
-
-        const data = await res.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawText) return { ok: true, texto: rawText, modelo: mod };
-      } catch (e) {
-        ultimoError = e.message;
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        const msgErr = (errData && errData.error && errData.error.message) ? errData.error.message : ('HTTP ' + res.status);
+        if (!primerError) primerError = res.status + ': ' + msgErr;
+        const mSugerido = msgErr.match(/models\/(gemini-[a-z0-9.-]+)/i);
+        if (mSugerido && mSugerido[1] && !modelos.includes(mSugerido[1])) modelos.splice(i + 1, 0, mSugerido[1]);
+        continue;
       }
+
+      const data = await res.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (rawText) {
+        modeloGeminiCache = mod;
+        return { ok: true, texto: rawText, modelo: mod };
+      }
+    } catch (e) {
+      if (!primerError) primerError = e.message;
     }
   }
-  return { ok: false, error: ultimoError || 'Clave no válida' };
+  return { ok: false, error: primerError || 'Error de conexion con Gemini' };
 }
 
 async function probarConexionGemini() {
-  const key = (config.geminiApiKey || '').trim();
-  if (!key) return { ok: false, error: 'Sin API Key' };
-  return await llamarEndpointGemini(key, 'Responde solo: {"ok":true}');
+  const key = (config.geminiApiKey || GEMINI_API_KEY_NATIVA).trim();
+  return await llamarEndpointGemini(key, 'Responde unicamente este JSON: {"ok":true}');
 }
 
-function detectarModoImpresion(texto) {
-  const t = texto.toLowerCase();
-  if (/(blanco y negro|\\bbn\\b|b\\/n|b y n|escala de grises)/.test(t)) return 'Blanco y Negro';
-  if (/(\\bcolor\\b|a color|colores)/.test(t)) return 'Color';
-  if (t.trim() === '1') return 'Blanco y Negro';
-  if (t.trim() === '2') return 'Color';
+function detectarConsultaProductoAjeno(texto) {
+  const t = (texto || '').toLowerCase();
+  return /\b(venden|tienen|manejan|hay|precio de|cuanto cuesta un|cuánto cuesta un)\b.*\b(mouse|raton|ratón|teclado|usb|memoria|cable|hdmi|audifonos|audífonos|cargador|funda|cartulina|pluma|lapiz|lápiz|cuaderno|libreta|folder|engargolado|enmicado|curp|acta)\b/i.test(t);
+}
+
+function detectarModoImpresion(texto, yaTieneModo = false) {
+  const t = (texto || '').toLowerCase().trim();
+  if (/(b[l]?anco y negro|\bbn\b|b\/n|b y n|escala de grises|negro)/.test(t)) return 'Blanco y Negro';
+  if (/(\bcolor\b|a color|colores)/.test(t)) return 'Color';
+  if (!yaTieneModo) {
+    if (t === '1') return 'Blanco y Negro';
+    if (t === '2') return 'Color';
+  }
   return null;
 }
 
-function detectarCantidadCopias(texto, modoYaDetectado) {
-  const t = texto.toLowerCase().trim();
-  const mapa = {
-    'una': 1, 'un juego': 1, 'una copia': 1, 'un tanto': 1, 'solo una': 1, 'nomas una': 1, 'nomás una': 1,
-    'dos': 2, 'dos copias': 2, 'dos juegos': 2,
-    'tres': 3, 'tres copias': 3, 'tres juegos': 3,
-    'cuatro': 4, 'cinco': 5, 'seis': 6, 'siete': 7, 'ocho': 8, 'nueve': 9, 'diez': 10
+// Detecta si el cliente pide voluntariamente varias copias o copias de una pagina especifica
+function detectarCopiasYRangoOpcional(texto) {
+  const t = (texto || '').toLowerCase().trim();
+  const palabrasNum = {
+    'una': 1, 'uno': 1, 'dos': 2, 'tres': 3, 'cuatro': 4, 'cinco': 5,
+    'seis': 6, 'siete': 7, 'ocho': 8, 'nueve': 9, 'diez': 10
   };
-  for (const [k, v] of Object.entries(mapa)) {
-    if (new RegExp(`\\\\b${k}\\\\b`, 'i').test(t)) return v;
+
+  let rangoDetectado = null;
+  let copiasDetectadas = null;
+
+  const mPagPrimero = t.match(/(?:p[aá]gina|pag|hoja)\s*(\d+(?:\s*(?:a\s*la|al|-)\s*\d+)?).*?(\d+|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:copia|copias|juego|juegos|veces|tanto|tantos)/i);
+  if (mPagPrimero) {
+    rangoDetectado = mPagPrimero[1].replace(/\s*(?:a\s*la|al)\s*/gi, '-').replace(/\s+/g, '');
+    const cRaw = mPagPrimero[2].toLowerCase();
+    copiasDetectadas = palabrasNum[cRaw] || parseInt(cRaw, 10);
+    return { copias: copiasDetectadas, rango: rangoDetectado };
   }
-  const mExp = t.match(/(\\d+)\\s*(copia|copias|juego|juegos|tanto|tantos|hoja|hojas)/);
-  if (mExp) return parseInt(mExp[1], 10);
-  if (/^\\d+$/.test(t) && !modoYaDetectado) {
-    const n = parseInt(t, 10);
-    if (n >= 1 && n <= 500) return n;
+
+  const mCopiasPrimero = t.match(/(\d+|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:copia|copias|juego|juegos|veces|tanto|tantos).*?(?:p[aá]gina|pag|hoja)\s*(\d+(?:\s*(?:a\s*la|al|-)\s*\d+)?)/i);
+  if (mCopiasPrimero) {
+    const cRaw = mCopiasPrimero[1].toLowerCase();
+    copiasDetectadas = palabrasNum[cRaw] || parseInt(cRaw, 10);
+    rangoDetectado = mCopiasPrimero[2].replace(/\s*(?:a\s*la|al)\s*/gi, '-').replace(/\s+/g, '');
+    return { copias: copiasDetectadas, rango: rangoDetectado };
   }
-  return null;
+
+  const mSoloRango = t.match(/(?:solo\s+la\s+|imprime\s+la\s+|de\s+la\s+)(?:p[aá]gina|pag|hoja)s?\s*(\d+(?:\s*(?:a\s*la|al|-)\s*\d+)?)/i);
+  if (mSoloRango) {
+    rangoDetectado = mSoloRango[1].replace(/\s*(?:a\s*la|al)\s*/gi, '-').replace(/\s+/g, '');
+  }
+
+  const mCopiasGen = t.match(/\b(\d+|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s*(?:copia|copias|juego|juegos|tanto|tantos|veces)\b/i);
+  if (mCopiasGen) {
+    const cRaw = mCopiasGen[1].toLowerCase();
+    copiasDetectadas = palabrasNum[cRaw] || parseInt(cRaw, 10);
+  }
+
+  return { copias: copiasDetectadas, rango: rangoDetectado };
 }
 
-function respuestaHumanaLocal(mensajeUsuario, sesionActiva, recienSubioArchivo) {
+function respuestaHumanaRespaldo(mensajeUsuario, sesionActiva, recienSubioArchivo) {
   const t = mensajeUsuario.toLowerCase().trim();
   const { fecha, hora } = obtenerFechaHoraActual();
 
-  if (/(que hora|qué hora|que dia|qué día|fecha de hoy|chatear conmigo)/.test(t)) {
-    return {
-      respuesta: `¡Claro! Hoy es *${fecha}* y son las *${hora}*. 😊 ¿En qué te ayudo?`,
-      modo: null, copias: null, listo: false
-    };
+  if (/(que hora|qué hora|que dia|qué día|fecha de hoy)/.test(t)) {
+    return { respuesta: 'Hoy es *' + fecha + '* y son las *' + hora + '*. 😊 ¿En qué te puedo ayudar?', modo: null, copias: 1, tamano: null, listo: false };
   }
 
-  if (/(editar|edicion|edición|collage|esquina|acomodar|juntar|varias fotos|4 imagenes|4 imágenes|rotar|tamaño)/.test(t) && !recienSubioArchivo && !sesionActiva) {
-    let layoutPref = 'collage_2x2';
-    if (/(esquina|4 esquinas|cada esquina)/.test(t)) layoutPref = 'esquinas';
-    return {
-      respuesta: `¡Sí, claro! 😊 Mándame las imágenes por aquí. Yo las acomodo en la hoja, te envío la *vista previa* en foto para que veas cómo queda y, si te gusta, la imprimimos.`,
-      modo: null, copias: null, listo: false, layoutPreferido: layoutPref
-    };
+  if (/(collage|editar|edicion|edición|acomodar|esquina)/.test(t)) {
+    return { respuesta: 'Por el momento no hacemos edición ni collages aquí en el chat, pero si nos mandas tu archivo listo con gusto te lo imprimimos. 😊', modo: null, copias: 1, tamano: null, listo: false };
   }
 
   if (sesionActiva) {
-    const modoDet = detectarModoImpresion(t);
-    if (modoDet && !recienSubioArchivo) sesionActiva.modo = modoDet;
-    const copiasDet = !recienSubioArchivo ? detectarCantidadCopias(t, !!modoDet) : null;
-    if (copiasDet) sesionActiva.copias = copiasDet;
-
-    if (/(asi esta bien|así está bien|asi mero|así mero|me gusta|imprimel|imprímel|listo|perfecto|si|sí)/.test(t)) {
-      if (sesionActiva.modo && !sesionActiva.copias) sesionActiva.copias = 1;
-    }
-
-    if (sesionActiva.modo && sesionActiva.copias) {
-      return {
-        respuesta: `¡Sale! Queda en *${sesionActiva.modo}* (${sesionActiva.copias} copia/s).`,
-        modo: sesionActiva.modo,
-        copias: sesionActiva.copias,
-        listo: true
-      };
-    }
-
     const pags = sesionActiva.paginas;
-    const cBN = sesionActiva.costoBN.toFixed(2);
-    const cCol = sesionActiva.costoColor.toFixed(2);
+    const copias = sesionActiva.copias || 1;
+    const cBN = (sesionActiva.costoBN * copias).toFixed(2);
+    const cCol = (sesionActiva.costoColor * copias).toFixed(2);
+
+    if (sesionActiva.esImagen) {
+      if (sesionActiva.tamano && sesionActiva.modo) {
+        return { respuesta: '¡Perfecto!', modo: sesionActiva.modo, copias, tamano: sesionActiva.tamano, listo: true };
+      }
+      if (!sesionActiva.tamano && !sesionActiva.modo) {
+        return {
+          respuesta: '¡Listo! Recibí tu ' + sesionActiva.etiqueta + '. 😊 ¿En qué tamaño te gustaría imprimirla (*toda la hoja completa*, *media hoja*, *un cuarto* o *tamaño credencial*) y la prefieres en *blanco y negro* ($' + cBN + ') o a *color* ($' + cCol + ')?',
+          modo: null, copias, tamano: null, listo: false
+        };
+      }
+      if (sesionActiva.tamano && !sesionActiva.modo) {
+        return {
+          respuesta: 'Anotado en *' + NOMBRES_TAMANO[sesionActiva.tamano] + '*. 👌 ¿La imprimimos en *blanco y negro* ($' + cBN + ') o a *color* ($' + cCol + ')?',
+          modo: null, copias, tamano: sesionActiva.tamano, listo: false
+        };
+      }
+      if (!sesionActiva.tamano && sesionActiva.modo) {
+        return {
+          respuesta: 'Sale en *' + sesionActiva.modo + '*. 👌 ¿De qué tamaño la quieres en la hoja (*hoja completa*, *media hoja*, *un cuarto* o *tamaño credencial*)?',
+          modo: sesionActiva.modo, copias, tamano: null, listo: false
+        };
+      }
+    }
+
+    if (sesionActiva.modo) {
+      return { respuesta: '¡Perfecto!', modo: sesionActiva.modo, copias, tamano: null, listo: true };
+    }
 
     if (recienSubioArchivo) {
       return {
-        respuesta: `¡Listo! Recibí tu ${sesionActiva.etiqueta} (*${pags} pág*).\nSale en *$${cBN} en B/N* o *$${cCol} a color*.\n\n¿En *blanco y negro* o *color*, y *cuántas copias*?`,
-        modo: sesionActiva.modo, copias: sesionActiva.copias, listo: false
-      };
-    }
-
-    if (sesionActiva.modo && !sesionActiva.copias) {
-      return {
-        respuesta: `Va en *${sesionActiva.modo}*. 👌 ¿Cuántas copias necesitas?`,
-        modo: sesionActiva.modo, copias: null, listo: false
-      };
-    }
-
-    if (!sesionActiva.modo && sesionActiva.copias) {
-      return {
-        respuesta: `Sale, *${sesionActiva.copias} copia(s)*. ¿En *blanco y negro* ($${cBN}) o a *color* ($${cCol})?`,
-        modo: null, copias: sesionActiva.copias, listo: false
+        respuesta: '¡Listo! Recibí tu ' + sesionActiva.etiqueta + ' (*' + pags + ' hoja/s*).\n💰 En *B/N sale en $' + cBN + '* y a *Color en $' + cCol + '* _(' + sesionActiva.resumenColor + ')_.\n\n¿Lo quieres en *blanco y negro* o a *color*?',
+        modo: null, copias, tamano: null, listo: false
       };
     }
 
     return {
-      respuesta: `¿Lo imprimimos en *blanco y negro* ($${cBN}) o a *color* ($${cCol}), y cuántas copias? _(O dime si quieres editarle algo más)_ 😊`,
-      modo: null, copias: null, listo: false
-    };
-  }
-
-  if (/(precio|cuanto|cuánto|a como|a cómo|costo|cobran)/.test(t)) {
-    return {
-      respuesta: `La hoja en *B/N está a $2.00* y a *color de $3.00 a $8.00* según cuánto color lleve. Pásame tu archivo o fotos y te cotizo al instante. 😊`,
-      modo: null, copias: null, listo: false
-    };
-  }
-
-  if (/(horario|abren|cierran|abierto)/.test(t)) {
-    return {
-      respuesta: `Abrimos de *${HORARIO}*. Cuando gustes pásame tus archivos por aquí.`,
-      modo: null, copias: null, listo: false
+      respuesta: '¿Tu archivo va en *blanco y negro* ($' + cBN + ') o a *color* ($' + cCol + ')? 😊',
+      modo: null, copias, tamano: null, listo: false
     };
   }
 
   return {
-    respuesta: `¡Hola! 👋 Pásame tu archivo (*PDF, Word, PowerPoint, Excel o Fotos*) para cotizar o armar tu diseño. ¿En qué te ayudo?`,
-    modo: null, copias: null, listo: false
+    respuesta: '¡Hola! 👋 Pásame tu archivo o foto (*PDF, Word, PowerPoint, Excel o Imagen*) para cotizártelo e imprimirlo.',
+    modo: null, copias: 1, tamano: null, listo: false
   };
 }
 
 async function consultarIA(chatId, mensajeUsuario, sesionActiva, recienSubioArchivo = false) {
   if (!historialChat[chatId]) historialChat[chatId] = [];
   historialChat[chatId].push({ role: 'Cliente', content: mensajeUsuario });
-  if (historialChat[chatId].length > 8) historialChat[chatId].shift();
+  if (historialChat[chatId].length > 10) historialChat[chatId].shift();
 
-  const { fecha, hora } = obtenerFechaHoraActual();
-  const estadoTexto = sesionActiva
-    ? `El cliente TIENE un archivo activo (${sesionActiva.etiqueta}, ${sesionActiva.paginas} hoja/s).
-       - Precio en Blanco y Negro: $${sesionActiva.costoBN.toFixed(2)} MXN.
-       - Precio a Color: $${sesionActiva.costoColor.toFixed(2)} MXN (${sesionActiva.resumenColor}).
-       - Modo elegido: ${sesionActiva.modo || 'Aún no dice'}.
-       - Copias elegidas: ${sesionActiva.copias || 'Aún no dice'}.`
-    : `El cliente aún NO ha enviado archivo.`;
+  if (sesionActiva) {
+    if (sesionActiva.esImagen && /\b(escaner|esc[aá]ner|aclarar|limpiar fondo|blanquear)\b/i.test(mensajeUsuario)) {
+      await redimensionarImagenSesion(sesionActiva, sesionActiva.tamano || 'completa', true);
+    }
 
-  const promptCompleto = `Eres "${NOMBRE_BOT}", una persona real, amable y muy breve que atiende el WhatsApp de "${NOMBRE_NEGOCIO}" en Ciudad Demo.
-Fecha y hora actual: ${fecha}, ${hora}. Horario: ${HORARIO}.
-Precios: B/N $2.00 MXN. Color de $3.00 a $8.00 MXN según cobertura de tinta.
-SÍ puedes editar fotos y armar collages (4 esquinas, 2x2, 2 por hoja, girar, tamaño, brillo) y enviar vista previa.
-Sé MUY BREVE (1 a 2 renglones).
-ESTADO: ${estadoTexto}
-HISTORIAL:
-${historialChat[chatId].map(h => `${h.role}: ${h.content}`).join('\\n')}
-Responde SOLO en JSON:
-{"respuesta":"texto corto","modo":"Blanco y Negro"|"Color"|null,"copias":numero_o_null,"listo":booleano,"edicion":{"aplicar":booleano,"layout":"esquinas"|"collage_2x2"|"2_vertical"|"2_horizontal"|"repetir_4"|"unica"|null,"orientacion":"vertical"|"horizontal"|null,"tamanoPct":numero_o_null,"rotarGrados":0|90|180|270|null}}`;
+    if (sesionActiva.esImagen) {
+      const tamLocal = detectarTamanoImagen(mensajeUsuario);
+      if (tamLocal && tamLocal !== sesionActiva.tamano) {
+        await redimensionarImagenSesion(sesionActiva, tamLocal);
+      }
+    }
 
-  const apiKey = (config.geminiApiKey || '').trim();
-  if (apiKey) {
-    const resIA = await llamarEndpointGemini(apiKey, promptCompleto);
-    if (resIA.ok) {
-      const parsed = extraerJsonDeTexto(resIA.texto);
-      if (parsed && parsed.respuesta) {
-        historialChat[chatId].push({ role: 'Asistente', content: parsed.respuesta });
-        return parsed;
+    const opc = detectarCopiasYRangoOpcional(mensajeUsuario);
+    if (opc.rango && opc.rango !== sesionActiva.rangoPaginas) {
+      aplicarRangoPaginasASesion(sesionActiva, opc.rango);
+    }
+    if (opc.copias && opc.copias >= 1) {
+      sesionActiva.copias = opc.copias;
+    }
+
+    if (!recienSubioArchivo) {
+      const yaTeniaModo = !!sesionActiva.modo;
+      const mLocal = detectarModoImpresion(mensajeUsuario, yaTeniaModo);
+      if (mLocal) sesionActiva.modo = mLocal;
+      if (/\b(doble cara|ambos lados|por los dos lados|duplex|dúplex)\b/i.test(mensajeUsuario)) {
+        sesionActiva.dobleCara = true;
+      } else if (/\b(una cara|un solo lado|normal)\b/i.test(mensajeUsuario)) {
+        sesionActiva.dobleCara = false;
       }
     }
   }
 
-  const localRes = respuestaHumanaLocal(mensajeUsuario, sesionActiva, recienSubioArchivo);
+  const { fecha, hora } = obtenerFechaHoraActual();
+  const copiasActuales = sesionActiva ? (sesionActiva.copias || 1) : 1;
+  const estadoTexto = sesionActiva
+    ? [
+        'El cliente TIENE un archivo cargado listo para cotizar/imprimir:',
+        '- Tipo de archivo: ' + sesionActiva.etiqueta + ' (' + (sesionActiva.esImagen ? 'ES UNA IMAGEN/FOTO' : 'ES UN DOCUMENTO YA LISTO (PDF/Office), NO PREGUNTAR TAMANO') + ').',
+        '- Paginas a imprimir: ' + sesionActiva.paginas + ' de ' + (sesionActiva.paginasTotalesArchivo || sesionActiva.paginas) + ' totales.',
+        '- Rango de paginas seleccionado: ' + (sesionActiva.rangoPaginas || 'Todas') + '.',
+        '- Cantidad de copias: ' + copiasActuales + ' (POR DEFECTO ES 1 COPIA. NUNCA PREGUNTES CUANTAS COPIAS OCUPA; solo cambialo si el cliente lo pide).',
+        sesionActiva.esImagen ? ('- Tamano de la imagen en la hoja: ' + (sesionActiva.tamano ? NOMBRES_TAMANO[sesionActiva.tamano] : 'Pendiente (preguntar si la quiere en toda la hoja completa, media hoja, un cuarto de hoja o tamano credencial)')) : '',
+        '- Precio total en Blanco y Negro: $' + (sesionActiva.costoBN * copiasActuales).toFixed(2) + ' MXN.',
+        '- Precio total a Color: $' + (sesionActiva.costoColor * copiasActuales).toFixed(2) + ' MXN (' + sesionActiva.resumenColor + ').',
+        '- Modo elegido hasta ahora: ' + (sesionActiva.modo || 'Pendiente (preguntar si B/N o Color)') + '.'
+      ].filter(Boolean).join('\n')
+    : 'El cliente aun NO ha enviado ningun archivo en esta sesion.';
+
+  const promptCompleto = [
+    'Eres el encargado humano (amable, atento, natural y directo) que atiende el WhatsApp de la papeleria "' + NOMBRE_NEGOCIO + '" en Ciudad Demo.',
+    'Fecha y hora actual: ' + fecha + ', ' + hora + '.',
+    'Horario de atencion: ' + HORARIO + '.',
+    '',
+    'REGLAS ESTRICTAS DE CONVERSACION:',
+    '1. Contesta SIEMPRE como una persona real de mostrador en Mexico, muy breve (de 1 a 3 renglones maximo).',
+    '2. PROHIBIDO PREGUNTAR CUANTAS COPIAS OCUPA EL CLIENTE. Siempre es 1 copia por defecto. Solo si el cliente pide 2 o mas copias (o por ejemplo "de la pagina 2 sacame 2 copias"), pones ese numero en "copias" y la pagina en "rangoPaginas".',
+    '3. Si el archivo ES UN DOCUMENTO (PDF, Word, PowerPoint, Excel, TXT), NUNCA preguntes en que tamano lo quiere ni cuantas copias quiere; solo dile cuantas paginas son, cuanto sale en B/N y a Color, y preguntale si lo quiere en Blanco y Negro o a Color. En cuanto tengas el "modo", marca "listo": true.',
+    '4. Si el archivo ES UNA IMAGEN/FOTO, preguntale de forma muy sencilla en que tamano la quiere en la hoja (toda la hoja completa, media hoja, un cuarto de hoja o tamano credencial) y si la quiere en Blanco y Negro o a Color. En cuanto ya tengas TANTO el "tamano" COMO el "modo", marca "listo": true de inmediato.',
+    '5. NUNCA digas "asi quedaria" ni preguntes "¿asi te gusta?", porque en cuanto el cliente diga el tamano y el modo el sistema registrara el pedido directamente con su codigo PIN.',
+    '',
+    'ESTADO ACTUAL DEL PEDIDO:',
+    estadoTexto,
+    '',
+    'HISTORIAL RECIENTE DE LA CONVERSACION:',
+    historialChat[chatId].map(h => h.role + ': ' + h.content).join('\n'),
+    '',
+    'Responde UNICAMENTE con un objeto JSON valido con este formato exacto:',
+    '{',
+    '  "respuesta": "tu respuesta breve y natural para el cliente",',
+    '  "modo": "Blanco y Negro" | "Color" | null,',
+    '  "copias": numero_entero_o_1,',
+    '  "tamano": "completa" | "media" | "cuarto" | "credencial" | null,',
+    '  "rangoPaginas": "ej. 2 o 1-3" | null,',
+    '  "dobleCara": true | false | null,',
+    '  "listo": true | false',
+    '}'
+  ].join('\n');
+
+  const apiKey = (config.geminiApiKey || GEMINI_API_KEY_NATIVA).trim();
+  const resIA = await llamarEndpointGemini(apiKey, promptCompleto);
+
+  if (resIA.ok) {
+    const parsed = extraerJsonDeTexto(resIA.texto);
+    if (parsed && parsed.respuesta) {
+      if (sesionActiva) {
+        if (sesionActiva.esImagen && parsed.tamano && ['completa', 'media', 'cuarto', 'credencial'].includes(parsed.tamano)) {
+          if (parsed.tamano !== sesionActiva.tamano) {
+            await redimensionarImagenSesion(sesionActiva, parsed.tamano);
+          }
+        }
+        if (parsed.rangoPaginas && String(parsed.rangoPaginas) !== sesionActiva.rangoPaginas) {
+          aplicarRangoPaginasASesion(sesionActiva, String(parsed.rangoPaginas));
+        }
+        if (typeof parsed.dobleCara === 'boolean') {
+          sesionActiva.dobleCara = parsed.dobleCara;
+        }
+        if (parsed.modo === 'Blanco y Negro' || parsed.modo === 'Color') {
+          sesionActiva.modo = parsed.modo;
+        } else if (sesionActiva.modo) {
+          parsed.modo = sesionActiva.modo;
+        }
+        if (typeof parsed.copias === 'number' && parsed.copias >= 1) {
+          sesionActiva.copias = Math.floor(parsed.copias);
+        } else if (!sesionActiva.copias) {
+          sesionActiva.copias = 1;
+        }
+
+        if (sesionActiva.esImagen) {
+          parsed.listo = !!(sesionActiva.tamano && sesionActiva.modo);
+        } else {
+          parsed.listo = !!sesionActiva.modo;
+        }
+      }
+      historialChat[chatId].push({ role: 'Asistente', content: parsed.respuesta });
+      return parsed;
+    }
+  } else {
+    console.error('⚠️ Aviso al llamar a Gemini API:', resIA.error);
+  }
+
+  const localRes = respuestaHumanaRespaldo(mensajeUsuario, sesionActiva, recienSubioArchivo);
   historialChat[chatId].push({ role: 'Asistente', content: localRes.respuesta });
   return localRes;
 }
 
 // ============================================================================
-// GRUPO DE CAJA E IMPRESORA CUPS
+// REGISTRO DE VENTAS Y GRUPO DE CAJA (BLOQUEO ESTRICTO DE IMPRESORAS + REPARACION)
 // ============================================================================
-function verificarImpresoraEnCUPS(nombre) {
-  return new Promise(resolve => exec(`lpstat -p "${nombre}"`, err => resolve(!err)));
+function registrarVentaEnCorte(orden) {
+  const { fechaCorta } = obtenerFechaHoraActual();
+  if (ventasDia.fecha !== fechaCorta) {
+    ventasDia = { fecha: fechaCorta, pedidos: 0, hojasBN: 0, hojasColor: 0, totalCobrado: 0, historialReciente: {} };
+  }
+  ventasDia.pedidos += 1;
+  if (orden.modo === 'Color') {
+    ventasDia.hojasColor += orden.totalHojas;
+  } else {
+    ventasDia.hojasBN += orden.totalHojas;
+  }
+  ventasDia.totalCobrado = Number((ventasDia.totalCobrado + orden.total).toFixed(2));
+  if (!ventasDia.historialReciente) ventasDia.historialReciente = {};
+  ventasDia.historialReciente[orden.pin] = orden;
+  guardarVentas();
 }
 
+function verificarImpresoraEnCUPS(nombre) {
+  return new Promise((resolve) => {
+    exec('lpstat -p "' + nombre + '"', (err, stdout, stderr) => {
+      const outStr = stdout ? String(stdout) : '';
+      const errStr = stderr ? String(stderr) : '';
+      const salida = (outStr + ' ' + errStr).trim();
+      if (err || !salida) {
+        return resolve({ ok: false, motivo: 'No detectada en CUPS (apagada o desconectada)' });
+      }
+      if (/disabled|paused|detenida|inhabilitada|unplugged|disconnected/i.test(salida)) {
+        return resolve({ ok: false, motivo: 'Pausada o desconectada (' + salida.split('\n')[0] + ')' });
+      }
+      return resolve({ ok: true, motivo: 'Lista en CUPS' });
+    });
+  });
+}
+
+function autoRepararImpresoraCUPS(nombre) {
+  return new Promise((resolve) => {
+    exec('cupsenable "' + nombre + '" && cupsaccept "' + nombre + '"', () => {
+      setTimeout(async () => {
+        const est = await verificarImpresoraEnCUPS(nombre);
+        resolve(est);
+      }, 600);
+    });
+  });
+}
+
+// Bloqueo estricto: NUNCA imprime en la otra impresora si falla la que pidio el cliente
 async function elegirImpresoraParaOrden(orden) {
-  if (orden.modo === 'Color') {
-    const existeEpson = await verificarImpresoraEnCUPS(config.impresoraColor);
-    if (existeEpson) return { impresora: config.impresoraColor, avisoFallback: null };
+  const esColor = (orden.modo === 'Color');
+  const impresoraDestino = esColor ? config.impresoraColor : config.impresoraBN;
+
+  if (esColor && !config.colorDisponible) {
     return {
-      impresora: config.impresoraBN,
-      avisoFallback: `_(Nota: Salió en "${config.impresoraBN}" porque "${config.impresoraColor}" aún no está conectada)_`
+      ok: false,
+      impresora: impresoraDestino,
+      mensajeError:
+        '🛑 *IMPRESIÓN DETENIDA (#' + orden.pin + ')*\n' +
+        'El pedido es a *Color*, pero el modo `!solobn` está activo.\n' +
+        '_(No se envió a la impresora B/N para evitar que salga en otro color que el cliente no pidió)_.\n\n' +
+        '🛠️ *Soluciones:*\n' +
+        '• Si ya hay tinta a color: envía `!color` y vuelve a escribir *' + orden.pin + '*.\n' +
+        '• Solo si el cliente acepta cambiarlo a B/N ($' + (orden.paginas * orden.copias * PRECIO_BN).toFixed(2) + ' MXN): escribe `!cambiarmodo ' + orden.pin + '`.\n' +
+        '• Para cancelar: escribe `!cancelar ' + orden.pin + '`.'
     };
   }
-  return { impresora: config.impresoraBN, avisoFallback: null };
+
+  let check = await verificarImpresoraEnCUPS(impresoraDestino);
+  if (!check.ok) {
+    check = await autoRepararImpresoraCUPS(impresoraDestino);
+  }
+
+  if (!check.ok) {
+    return {
+      ok: false,
+      impresora: impresoraDestino,
+      mensajeError:
+        '⚠️ *NO SE PUDO IMPRIMIR EL PEDIDO #' + orden.pin + ' (' + orden.modo + ')*\n' +
+        '_(El pedido se retuvo y NO se mandó a la otra impresora para respetar el color que pidió el cliente)_.\n\n' +
+        '🔍 *Qué pasó en ' + impresoraDestino + ':* ' + check.motivo + '\n\n' +
+        '🛠️ *Soluciones:*\n' +
+        '1️⃣ Revisa que *' + impresoraDestino + '* esté encendida y bien conectada por USB.\n' +
+        '2️⃣ Escribe `!reparar` aquí en el grupo y vuelve a enviar *' + orden.pin + '*.\n' +
+        '3️⃣ Solo si el cliente autoriza cambiarlo a ' + (esColor ? 'Blanco y Negro' : 'Color') + ': escribe `!cambiarmodo ' + orden.pin + '`.'
+    };
+  }
+
+  return { ok: true, impresora: impresoraDestino, mensajeError: null };
 }
+
+function construirComandoLP(impresora, orden, forzarGris) {
+  const opciones = ['-d "' + impresora + '"', '-n ' + (orden.copias || 1), '-o fit-to-page'];
+  if (forzarGris) opciones.push('-o ColorModel=Gray');
+  if (orden.dobleCara) opciones.push('-o sides=two-sided-long-edge');
+  if (orden.rangoPaginas) opciones.push('-o page-ranges=' + orden.rangoPaginas);
+  return 'lp ' + opciones.join(' ') + ' "' + orden.archivo + '"';
+}
+
+const TEXTO_COMANDOS_CAJA =
+  '📋 *COMANDOS Y ATAJOS DEL GRUPO DE IMPRESIONES (' + NOMBRE_BOT + ')*\n\n' +
+  '🖨️ *PEDIDOS E IMPRESIÓN:*\n' +
+  '• *PIN (ej. `4812`)* ➔ Libera e imprime el pedido únicamente en su impresora asignada.\n' +
+  '• `pendientes` o `lista` ➔ Muestra todos los pedidos en cola esperando pago.\n' +
+  '• `!detalle PIN` ➔ Muestra el desglose hoja por hoja de tinta y precio del pedido.\n' +
+  '• `!aclarar PIN` ➔ Aplica el Modo Escáner Nítido al PDF de una foto oscura antes de imprimir.\n' +
+  '• `!reimprimir PIN` ➔ Reimprime un pedido de los últimos 20 min sin cobrarlo doble.\n' +
+  '• `!cambiarmodo PIN` ➔ Cambia un pedido entre Color y B/N recalculando el precio (solo si el cliente lo pide).\n' +
+  '• `!cancelar PIN` ➔ Borra un pedido pendiente y elimina su archivo.\n\n' +
+  '🛠️ *IMPRESORAS Y SOLUCIÓN DE FALLOS:*\n' +
+  '• `!reparar` ➔ Destraba colas en CUPS y reactiva automáticamente ambas impresoras.\n' +
+  '• `!estado` o `!testia` ➔ Muestra el estado de las impresoras en CUPS, cola y conexión con Gemini AI.\n' +
+  '• `!solobn` ➔ Pausa impresiones a color.\n' +
+  '• `!color` ➔ Reactiva impresiones a color.\n' +
+  '• `!impresoracolor Nombre` ➔ Cambia el nombre de la impresora a color en CUPS.\n\n' +
+  '💰 *CAJA Y MOSTRADOR:*\n' +
+  '• `!corte` o `!ventas` ➔ Muestra las ventas del día y conteo de hojas B/N y Color.\n' +
+  '• `!reiniciarcorte` ➔ Reinicia el contador del día a $0.00 MXN.\n' +
+  '• `!r Tu respuesta` ➔ Responde desde aquí al último cliente que hizo una duda de mostrador.\n' +
+  '• `!caja` ➔ Vincula este grupo como Caja.\n' +
+  '• `!ayuda` o `!comandos` ➔ Muestra todos estos comandos.';
 
 async function manejarGrupoCaja(msg, texto) {
   const t = texto.trim();
@@ -1041,165 +1102,345 @@ async function manejarGrupoCaja(msg, texto) {
   if (tLow === '!caja' || tLow === 'caja') {
     config.grupoCaja = msg.from;
     guardarConfig();
-    await enviar(msg.from, `✅ *Caja vinculada con ${NOMBRE_BOT}.* Envía el *código de 4 dígitos* para imprimir.`);
+    await enviar(msg.from, '✅ *Grupo de Caja vinculado con ' + NOMBRE_BOT + '.*\n\n' + TEXTO_COMANDOS_CAJA);
     return;
   }
 
-  if (tLow === '!testia') {
-    const r = await probarConexionGemini();
-    if (r.ok) {
-      await enviar(msg.from, `✅ *Gemini AI está conectado* (Modelo: *${r.modelo}*).`);
-    } else {
-      await enviar(msg.from, `⚠️ *Google rechazó la clave actual (${r.error}).*\nEl bot está usando su *Motor Inteligente Local* sin fallos.\nSi quieres activar Gemini Cloud, crea una clave que empiece con *AIzaSy...* en *aistudio.google.com/app/apikey* y envíala con \`!apikey AIzaSy...\``);
+  if (tLow === '!ayuda' || tLow === '!comandos' || tLow === 'ayuda' || tLow === 'comandos') {
+    await enviar(msg.from, TEXTO_COMANDOS_CAJA);
+    return;
+  }
+
+  if (tLow === '!reparar') {
+    const cmdRep = 'cancel -a && cupsenable "' + config.impresoraBN + '" && cupsaccept "' + config.impresoraBN + '" && cupsenable "' + config.impresoraColor + '" && cupsaccept "' + config.impresoraColor + '"';
+    exec(cmdRep, async () => {
+      const okBN = await verificarImpresoraEnCUPS(config.impresoraBN);
+      const okCol = await verificarImpresoraEnCUPS(config.impresoraColor);
+      await enviar(
+        msg.from,
+        '🔧 *Auto-reparación de CUPS ejecutada:*\n' +
+        '• *B/N (' + config.impresoraBN + '):* ' + (okBN.ok ? '🟢 Lista' : ('🔴 ' + okBN.motivo)) + '\n' +
+        '• *Color (' + config.impresoraColor + '):* ' + (okCol.ok ? '🟢 Lista' : ('🔴 ' + okCol.motivo))
+      );
+    });
+    return;
+  }
+
+  if (tLow.startsWith('!detalle ')) {
+    const pinDet = tLow.replace('!detalle ', '').trim();
+    const ordDet = ordenes[pinDet] || (ventasDia.historialReciente && ventasDia.historialReciente[pinDet]);
+    if (!ordDet || !fs.existsSync(ordDet.archivo)) {
+      return await enviar(msg.from, '❌ No se encontró el archivo del pedido *#' + pinDet + '*.');
     }
+    const tinta = await analizarTintaPDF(ordDet.archivo, ordDet.paginas);
+    let msgDet = '🔎 *DESGLOSE POR PÁGINA DEL PEDIDO #' + pinDet + '*\n';
+    tinta.detallesPorPagina.forEach((d, i) => {
+      msgDet += '• *Pág ' + (i + 1) + ':* ' + d.pctColor + '% tinta (' + d.nivel + ') ➔ Color: $' + d.precioColor.toFixed(2) + ' | B/N: $2.00\n';
+    });
+    msgDet += '\n💰 *Total registrado (' + ordDet.modo + ' × ' + ordDet.copias + ' copia/s):* *$' + ordDet.total.toFixed(2) + ' MXN*';
+    await enviar(msg.from, msgDet);
+    return;
+  }
+
+  if (tLow.startsWith('!aclarar ')) {
+    const pinAcl = tLow.replace('!aclarar ', '').trim();
+    const ordAcl = ordenes[pinAcl];
+    if (!ordAcl || !ordAcl.rutasOriginales || !ordAcl.rutasOriginales.length) {
+      return await enviar(msg.from, '❌ El pedido *#' + pinAcl + '* no es una imagen activa.');
+    }
+    const ok = await convertirImagenesAPdfSimple(ordAcl.rutasOriginales, ordAcl.archivo, ordAcl.tamano || 'completa', true);
+    if (!ok) return await enviar(msg.from, '⚠️ No se pudo aplicar el filtro escáner a *#' + pinAcl + '*.');
+    const tinta = await analizarTintaPDF(ordAcl.archivo, ordAcl.paginas);
+    ordAcl.total = Number(((ordAcl.modo === 'Blanco y Negro' ? tinta.totalBNPorJuego : tinta.totalColorPorJuego) * ordAcl.copias).toFixed(2));
+    ordAcl.detalleTinta = ordAcl.modo === 'Color' ? tinta.resumenNiveles : ('$' + PRECIO_BN.toFixed(2) + ' c/u');
+    guardarOrdenes();
+    await enviar(msg.from, '✨ *Modo Escáner aplicado al PDF del pedido #' + pinAcl + '* (sombras eliminadas).\n💰 *Nuevo total a cobrar:* *$' + ordAcl.total.toFixed(2) + ' MXN*\nEnvía *' + pinAcl + '* para imprimir.');
+    return;
+  }
+
+  if (tLow.startsWith('!cambiarmodo ')) {
+    const pinMod = tLow.replace('!cambiarmodo ', '').trim();
+    if (!ordenes[pinMod]) return await enviar(msg.from, '❌ No existe el pedido pendiente *#' + pinMod + '*.');
+    const ord = ordenes[pinMod];
+    if (ord.modo === 'Color') {
+      ord.modo = 'Blanco y Negro';
+      ord.total = Number((ord.paginas * ord.copias * PRECIO_BN).toFixed(2));
+      ord.detalleTinta = '$' + PRECIO_BN.toFixed(2) + ' c/u';
+    } else {
+      const tinta = await analizarTintaPDF(ord.archivo, ord.paginas);
+      ord.modo = 'Color';
+      ord.total = Number((tinta.totalColorPorJuego * ord.copias).toFixed(2));
+      ord.detalleTinta = tinta.resumenNiveles;
+    }
+    guardarOrdenes();
+    await enviar(msg.from, '🔄 Pedido *#' + pinMod + '* cambiado a *' + ord.modo + '*.\n💰 *Nuevo total a cobrar: $' + ord.total.toFixed(2) + ' MXN*.\nEscribe *' + pinMod + '* para imprimirlo.');
+    return;
+  }
+
+  if (tLow.startsWith('!r ')) {
+    const resp = t.substring(3).trim();
+    if (!ultimoClienteMostrador) return await enviar(msg.from, '⚠️ No hay ninguna consulta reciente de mostrador para responder.');
+    await enviar(ultimoClienteMostrador, '💬 *Respuesta de mostrador:* ' + resp);
+    await enviar(msg.from, '✅ Respuesta enviada al cliente.');
+    return;
+  }
+
+  if (tLow === '!testia' || tLow === '!estado') {
+    const r = await probarConexionGemini();
+    const okBN = await verificarImpresoraEnCUPS(config.impresoraBN);
+    const okCol = await verificarImpresoraEnCUPS(config.impresoraColor);
+    const numPend = Object.keys(ordenes).length;
+
+    await enviar(
+      msg.from,
+      '📊 *ESTADO DEL SISTEMA (' + NOMBRE_BOT + ')*\n' +
+      '• *Gemini AI:* ' + (r.ok ? ('✅ Conectado (' + r.modelo + ')') : ('⚠️ Error (' + r.error + ')')) + '\n' +
+      '• *Impresora B/N (' + config.impresoraBN + '):* ' + (okBN.ok ? '🟢 Lista en CUPS' : ('🔴 ' + okBN.motivo)) + '\n' +
+      '• *Impresora Color (' + config.impresoraColor + '):* ' + (okCol.ok ? '🟢 Lista en CUPS' : ('🔴 ' + okCol.motivo)) + '\n' +
+      '• *Pedidos pendientes en cola:* ' + numPend
+    );
+    return;
+  }
+
+  if (tLow === '!corte' || tLow === '!ventas' || tLow === 'corte') {
+    const { fechaCorta } = obtenerFechaHoraActual();
+    if (ventasDia.fecha !== fechaCorta) {
+      ventasDia = { fecha: fechaCorta, pedidos: 0, hojasBN: 0, hojasColor: 0, totalCobrado: 0, historialReciente: {} };
+      guardarVentas();
+    }
+    await enviar(
+      msg.from,
+      '💰 *CORTE DE CAJA DEL DÍA (' + ventasDia.fecha + ')*\n' +
+      '• *Pedidos impresos:* ' + ventasDia.pedidos + '\n' +
+      '• *Hojas B/N:* ' + ventasDia.hojasBN + '\n' +
+      '• *Hojas Color:* ' + ventasDia.hojasColor + '\n' +
+      '• *Total cobrado hoy:* *$' + ventasDia.totalCobrado.toFixed(2) + ' MXN*'
+    );
+    return;
+  }
+
+  if (tLow === '!reiniciarcorte') {
+    const { fechaCorta } = obtenerFechaHoraActual();
+    ventasDia = { fecha: fechaCorta, pedidos: 0, hojasBN: 0, hojasColor: 0, totalCobrado: 0, historialReciente: {} };
+    guardarVentas();
+    await enviar(msg.from, '🔄 Contador de ventas del día reiniciado a *$0.00 MXN*.');
+    return;
+  }
+
+  if (tLow.startsWith('!cancelar ')) {
+    const pinBorrar = tLow.replace('!cancelar ', '').trim();
+    if (!ordenes[pinBorrar]) return await enviar(msg.from, '❌ No hay ningún pedido pendiente con el código *#' + pinBorrar + '*.');
+    const ordB = ordenes[pinBorrar];
+    delete ordenes[pinBorrar];
+    guardarOrdenes();
+    try { if (fs.existsSync(ordB.archivo)) fs.unlinkSync(ordB.archivo); } catch (e) {}
+    for (const rImg of (ordB.rutasOriginales || [])) {
+      try { if (fs.existsSync(rImg)) fs.unlinkSync(rImg); } catch (e) {}
+    }
+    await enviar(msg.from, '🗑️ Pedido *#' + pinBorrar + '* eliminado de la cola.');
+    return;
+  }
+
+  if (tLow.startsWith('!reimprimir ')) {
+    const pinRe = tLow.replace('!reimprimir ', '').trim();
+    const ordRe = (ventasDia.historialReciente && ventasDia.historialReciente[pinRe]) || ordenes[pinRe];
+    if (!ordRe || !fs.existsSync(ordRe.archivo)) {
+      return await enviar(msg.from, '❌ El archivo del pedido *#' + pinRe + '* ya no está disponible en caché para reimprimir.');
+    }
+    const sel = await elegirImpresoraParaOrden(ordRe);
+    if (!sel.ok) return await enviar(msg.from, sel.mensajeError);
+    const forzarGris = (ordRe.modo === 'Blanco y Negro');
+    const cmd = construirComandoLP(sel.impresora, ordRe, forzarGris);
+    await enviar(msg.from, '🔁 *Reimprimiendo pedido #' + pinRe + '* en *' + sel.impresora + '*...');
+    exec(cmd);
     return;
   }
 
   if (tLow === '!solobn') {
     config.colorDisponible = false; guardarConfig();
-    await enviar(msg.from, `⚪ Modo *Solo Blanco y Negro* activado.`);
+    await enviar(msg.from, '⚪ Modo *Solo Blanco y Negro* activado.');
     return;
   }
 
   if (tLow === '!color') {
     config.colorDisponible = true; guardarConfig();
-    await enviar(msg.from, `🎨 Modo *Color* activado ($3 a $10 MXN según cobertura).`);
+    await enviar(msg.from, '🎨 Modo *Color* activado ($3 a $10 MXN según cobertura).');
     return;
   }
 
   if (tLow.startsWith('!impresoracolor ')) {
     config.impresoraColor = t.substring('!impresoracolor '.length).trim();
     guardarConfig();
-    await enviar(msg.from, `🖨️🎨 Impresora Color configurada: *${config.impresoraColor}*`);
+    await enviar(msg.from, '🖨️🎨 Impresora Color configurada: *' + config.impresoraColor + '*');
     return;
   }
 
   if (tLow === 'pendientes' || tLow === 'lista') {
     const codigos = Object.keys(ordenes);
-    if (!codigos.length) return await enviar(msg.from, `📭 Sin pedidos pendientes.`);
-    let r = `📋 *PENDIENTES (${codigos.length}):*\\n`;
+    if (!codigos.length) return await enviar(msg.from, '📭 No hay pedidos pendientes por imprimir.');
+    let r = '📋 *PEDIDOS PENDIENTES (' + codigos.length + '):*\n';
     for (const pin of codigos) {
       const o = ordenes[pin];
-      r += `• *#${pin}*: ${o.paginas} pág × ${o.copias} (${o.modo}) ➔ *$${o.total.toFixed(2)}*\\n`;
+      const extras = [o.tamano ? NOMBRES_TAMANO[o.tamano] : null, o.rangoPaginas ? ('págs ' + o.rangoPaginas) : null, o.dobleCara ? 'doble cara' : null].filter(Boolean).join(', ');
+      r += '• *#' + pin + '*: ' + o.paginas + ' pág × ' + o.copias + ' (' + o.modo + (extras ? (' | ' + extras) : '') + ') ➔ *$' + o.total.toFixed(2) + '*\n';
     }
     await enviar(msg.from, r);
     return;
   }
 
-  if (/^\\d{4}$/.test(tLow)) {
+  if (/^\d{4}$/.test(tLow)) {
     const pin = tLow;
     if (!config.grupoCaja) { config.grupoCaja = msg.from; guardarConfig(); }
-    if (!ordenes[pin]) return await enviar(msg.from, `❌ El código *${pin}* no existe o ya se imprimió.`);
+    if (!ordenes[pin]) return await enviar(msg.from, '❌ El código *' + pin + '* no existe o ya fue impreso.');
 
     const orden = ordenes[pin];
     const sel = await elegirImpresoraParaOrden(orden);
-    const colorOpt = (orden.modo === 'Blanco y Negro' || sel.avisoFallback) ? '-o ColorModel=Gray' : '';
-    const cmd = `lp -d "${sel.impresora}" -n ${orden.copias} -o fit-to-page ${colorOpt} "${orden.archivo}"`;
 
-    await enviar(msg.from, `🖨️ *Imprimiendo #${pin}* (${orden.paginas} pág × ${orden.copias} en ${orden.modo}) | Cobrado: *$${orden.total.toFixed(2)} MXN*${sel.avisoFallback ? '\\n' + sel.avisoFallback : ''}`);
+    if (!sel.ok) {
+      await enviar(msg.from, sel.mensajeError);
+      return;
+    }
+
+    const forzarGris = (orden.modo === 'Blanco y Negro');
+    const cmd = construirComandoLP(sel.impresora, orden, forzarGris);
+    const tamStr = orden.tamano ? (' | ' + NOMBRES_TAMANO[orden.tamano]) : '';
+
+    await enviar(
+      msg.from,
+      '🖨️ *Imprimiendo pedido #' + pin + ' en ' + sel.impresora + '...*\n' +
+      '• *Archivo:* ' + orden.etiqueta + ' (' + orden.paginas + ' pág × ' + orden.copias + ' copia/s)\n' +
+      '• *Modo:* ' + orden.modo + ' _(' + orden.detalleTinta + ')_' + tamStr + (orden.dobleCara ? ' | Doble cara' : '') + (orden.rangoPaginas ? (' | Págs: ' + orden.rangoPaginas) : '') + '\n' +
+      '• *Total cobrado:* *$' + orden.total.toFixed(2) + ' MXN*'
+    );
 
     exec(cmd, async (err) => {
-      if (err) return await enviar(msg.from, `⚠️ Error de impresora en #${pin}. Verifica que *${sel.impresora}* esté encendida.`);
-      if (orden.cliente) {
-        try { await enviar(orden.cliente, `🖨️ *¡Tu pedido #${pin} ya se está imprimiendo!* Pasa al mostrador por tus hojas. ¡Gracias! 😊`); } catch (e) {}
+      if (err) {
+        return await enviar(
+          msg.from,
+          '⚠️ *Error de comunicación con ' + sel.impresora + ' en el pedido #' + pin + '.*\n' +
+          'El pedido sigue guardado y NO se envió a otra impresora.\n' +
+          '👉 Verifica que esté encendida, escribe `!reparar` y vuelve a enviar *' + pin + '*.'
+        );
       }
+      if (orden.cliente) {
+        try { await enviar(orden.cliente, '🖨️ *¡Tu pedido #' + pin + ' ya se está imprimiendo!* Pasa al mostrador por tus hojas. ¡Muchas gracias por tu compra! 😊'); } catch (e) {}
+      }
+      registrarVentaEnCorte(orden);
       const rutaTemp = orden.archivo;
+      const imgsTemp = orden.rutasOriginales || [];
       delete ordenes[pin];
       guardarOrdenes();
-      setTimeout(() => { try { if (fs.existsSync(rutaTemp)) fs.unlinkSync(rutaTemp); } catch (e) {} }, 60000);
+      setTimeout(() => {
+        try {
+          if (fs.existsSync(rutaTemp)) fs.unlinkSync(rutaTemp);
+          for (const rImg of imgsTemp) {
+            if (fs.existsSync(rImg)) fs.unlinkSync(rImg);
+          }
+          if (ventasDia.historialReciente && ventasDia.historialReciente[pin]) {
+            delete ventasDia.historialReciente[pin];
+            guardarVentas();
+          }
+        } catch (e) {}
+      }, 20 * 60 * 1000);
     });
   }
 }
 
 // ============================================================================
-// PROCESAMIENTO SEGURO DE ÁLBUM DE FOTOS / COLLAGES (CON TRY-CATCH TOTAL)
+// PROCESAMIENTO DE IMAGENES (PREGUNTA TAMANO Y ESCALA EL PDF AUTOMATICAMENTE)
 // ============================================================================
-async function procesarAlbumImagenes(chatId) {
+async function procesarLoteImagenesSimple(chatId) {
   try {
-    const dataAlbum = colaAlbum[chatId];
-    if (!dataAlbum || !dataAlbum.mensajes.length) return;
-    const listaMsgs = dataAlbum.mensajes.slice();
-    const textoAcumulado = dataAlbum.texto || '';
-    delete colaAlbum[chatId];
+    const lote = colaImagenes[chatId];
+    if (!lote || !lote.mensajes.length) return;
+    const listaMsgs = lote.mensajes.slice();
+    const textoAcumulado = (lote.texto || '').trim();
+    delete colaImagenes[chatId];
 
-    const nuevasRutas = [];
+    const rutasDescargadas = [];
     for (let i = 0; i < listaMsgs.length; i++) {
       const m = listaMsgs[i];
       const media = await descargarArchivoSeguro(m);
       if (media && media.data) {
-        const rutaImg = path.join(RUTA_ARCHIVOS, `img_${Date.now()}_${i}.jpg`);
+        const rutaImg = path.join(RUTA_ARCHIVOS, 'img_' + Date.now() + '_' + i + '.jpg');
         fs.writeFileSync(rutaImg, Buffer.from(media.data, 'base64'));
-        nuevasRutas.push(rutaImg);
+        rutasDescargadas.push(rutaImg);
       }
     }
 
-    if (nuevasRutas.length === 0) {
-      await enviar(chatId, `⚠️ No pude descargar tus imágenes. ¿Me las podrías reenviar por favor?`);
+    if (rutasDescargadas.length === 0) {
+      await enviar(chatId, '⚠️ No pude descargar tu imagen. ¿Me la podrías reenviar por favor?');
       return;
     }
 
-    let sesion = sesiones[chatId];
-    if (!sesion || !sesion.esImagenEditable) {
-      sesion = {
-        esImagenEditable: true,
-        imagenes: [],
-        edicion: crearEdicionPorDefecto(),
-        archivo: null,
-        rutaPrevia: null,
-        paginas: 1,
-        etiqueta: 'diseño',
-        costoBN: PRECIO_BN,
-        costoColor: PRECIO_COLOR_MED,
-        resumenColor: '',
-        modo: null,
-        copias: null
-      };
-      sesiones[chatId] = sesion;
+    if (sesiones[chatId]) {
+      try { if (sesiones[chatId].archivo && fs.existsSync(sesiones[chatId].archivo)) fs.unlinkSync(sesiones[chatId].archivo); } catch (e) {}
+      for (const rOld of (sesiones[chatId].rutasOriginales || [])) {
+        try { if (fs.existsSync(rOld)) fs.unlinkSync(rOld); } catch (e) {}
+      }
     }
 
-    // Si el cliente había pedido "una en cada esquina" o "collage" antes de mandar las fotos
-    if (preferenciasDiseno[chatId]) {
-      sesion.edicion.layout = preferenciasDiseno[chatId];
-      delete preferenciasDiseno[chatId];
-    }
+    const idTemp = Date.now().toString().slice(-6);
+    const rutaPdfFinal = path.join(RUTA_ARCHIVOS, 'temp_' + idTemp + '.pdf');
 
-    sesion.imagenes.push(...nuevasRutas);
-    if (sesion.imagenes.length > 8) sesion.imagenes = sesion.imagenes.slice(-8);
+    const tamanoInicial = detectarTamanoImagen(textoAcumulado);
+    const modoEscanerInicial = /\b(escaner|esc[aá]ner|aclarar|limpiar fondo|blanquear)\b/i.test(textoAcumulado);
+    const okPdf = await convertirImagenesAPdfSimple(
+      rutasDescargadas,
+      rutaPdfFinal,
+      tamanoInicial || 'completa',
+      modoEscanerInicial
+    );
 
-    if (textoAcumulado.trim()) {
-      const det = detectarCambiosEdicionLocal(textoAcumulado, sesion.edicion);
-      sesion.edicion = det.edicion;
-    }
-
-    const idBase = Date.now().toString().slice(-6);
-    const render = await renderizarImagenesConVistaPrevia(sesion.imagenes, sesion.edicion, idBase);
-    if (!render.ok) {
-      await enviar(chatId, `⚠️ Hubo un detalle al armar la vista previa. ¿Podrías intentar enviarme las fotos de nuevo?`);
+    if (!okPdf || !fs.existsSync(rutaPdfFinal)) {
+      await enviar(chatId, '⚠️ Hubo un problema procesando tu imagen. ¿Podrías enviármela de nuevo?');
       return;
     }
 
-    if (sesion.archivo && fs.existsSync(sesion.archivo)) { try { fs.unlinkSync(sesion.archivo); } catch (e) {} }
-    if (sesion.rutaPrevia && fs.existsSync(sesion.rutaPrevia)) { try { fs.unlinkSync(sesion.rutaPrevia); } catch (e) {} }
+    const numFotos = rutasDescargadas.length;
+    const tinta = await analizarTintaPDF(rutaPdfFinal, numFotos);
+    const opc = detectarCopiasYRangoOpcional(textoAcumulado);
 
-    sesion.archivo = render.rutaPdf;
-    sesion.rutaPrevia = render.rutaPreviaJpg;
-    sesion.etiqueta = sesion.imagenes.length > 1 ? `collage (${sesion.imagenes.length} fotos)` : 'foto';
+    sesiones[chatId] = {
+      esImagen: true,
+      rutasOriginales: rutasDescargadas,
+      archivo: rutaPdfFinal,
+      tamano: tamanoInicial,
+      modoEscaner: modoEscanerInicial,
+      paginas: tinta.paginas,
+      paginasTotalesArchivo: tinta.paginas,
+      detallesPorPagina: tinta.detallesPorPagina,
+      etiqueta: numFotos > 1 ? (numFotos + ' imágenes') : 'imagen',
+      costoBN: tinta.totalBNPorJuego,
+      costoColor: tinta.totalColorPorJuego,
+      resumenColor: tinta.resumenNiveles,
+      rangoPaginas: null,
+      dobleCara: false,
+      modo: detectarModoImpresion(textoAcumulado, false),
+      copias: opc.copias || 1
+    };
 
-    const tinta = await analizarTintaPDF(sesion.archivo, 1);
-    sesion.paginas = 1;
-    sesion.costoBN = tinta.totalBNPorJuego;
-    sesion.costoColor = tinta.totalColorPorJuego;
-    sesion.resumenColor = tinta.resumenNiveles;
+    if (sesiones[chatId].tamano && sesiones[chatId].modo) {
+      await finalizarOrden(chatId, sesiones[chatId]);
+      return;
+    }
 
-    const caption = `✨ *Aquí tienes la vista previa de tu ${sesion.etiqueta}*\n` +
-                    `💰 *Blanco y Negro:* $${sesion.costoBN.toFixed(2)} | *Color:* $${sesion.costoColor.toFixed(2)} _(${sesion.resumenColor})_\n\n` +
-                    `¿Te gusta cómo quedó o quieres cambiarle algo (ej. *"una en cada esquina"*, *"más chica"*, *"girar"*, *"horizontal"*)?\n` +
-                    `👉 Si ya te gusta, dime si la quieres en *B/N o Color* y *cuántas copias*.`;
+    const resIA = await consultarIA(
+      chatId,
+      textoAcumulado || ('Acabo de enviar ' + (numFotos > 1 ? (numFotos + ' imágenes') : 'una imagen') + ' para imprimir'),
+      sesiones[chatId],
+      true
+    );
 
-    await enviarVistaPrevia(chatId, sesion.rutaPrevia, caption);
+    if (resIA.listo && sesiones[chatId].tamano && sesiones[chatId].modo) {
+      await finalizarOrden(chatId, sesiones[chatId]);
+      return;
+    }
+
+    await enviar(chatId, resIA.respuesta);
   } catch (err) {
-    console.error('Error en procesarAlbumImagenes:', err);
-    try { await enviar(chatId, `⚠️ Ocurrió un detalle procesando las fotos. Intenta de nuevo por favor.`); } catch (e) {}
+    console.error('Error en procesarLoteImagenesSimple:', err.message);
+    try { await enviar(chatId, '⚠️ Ocurrió un detalle al leer tu imagen. Intenta reenviarla por favor.'); } catch (e) {}
   }
 }
 
@@ -1219,17 +1460,18 @@ async function procesarMensaje(msg) {
     }
 
     const texto = (msg.body || '').trim();
-    if (texto.startsWith('\\u200B') || mensajesPropios.has(texto)) return;
+    if (texto.startsWith('\u200B') || mensajesPropios.has(texto)) return;
 
-    if (texto.startsWith('!apikey ')) {
-      const nuevaKey = texto.replace('!apikey ', '').trim();
+    if (texto.toLowerCase().startsWith('!apikey ')) {
+      const nuevaKey = texto.substring(8).trim();
       config.geminiApiKey = nuevaKey;
+      modeloGeminiCache = null;
       guardarConfig();
       const prueba = await probarConexionGemini();
       if (prueba.ok) {
-        await enviar(msg.from, `🔑 *API Key conectada con éxito* (Modelo: *${prueba.modelo}*).`);
+        await enviar(msg.from, '✅ *¡API Key de Gemini actualizada y conectada!* (Modelo: *' + prueba.modelo + '*).');
       } else {
-        await enviar(msg.from, `⚠️ Clave guardada, pero Google reportó: \`${prueba.error}\`.\nEl *Motor Humano Local* seguirá respondiendo sin interrupciones.`);
+        await enviar(msg.from, '⚠️ Google reportó un error con esa clave: `' + prueba.error + '`.');
       }
       return;
     }
@@ -1246,80 +1488,72 @@ async function procesarMensaje(msg) {
 
     if (tLow === 'cancelar' || tLow === 'reiniciar' || tLow === 'limpiar') {
       if (sesiones[chatId]) {
-        if (sesiones[chatId].archivo) { try { fs.unlinkSync(sesiones[chatId].archivo); } catch (e) {} }
-        if (sesiones[chatId].rutaPrevia) { try { fs.unlinkSync(sesiones[chatId].rutaPrevia); } catch (e) {} }
-        if (sesiones[chatId].imagenes) {
-          for (const p of sesiones[chatId].imagenes) { try { fs.unlinkSync(p); } catch (e) {} }
+        try { if (sesiones[chatId].archivo && fs.existsSync(sesiones[chatId].archivo)) fs.unlinkSync(sesiones[chatId].archivo); } catch (e) {}
+        for (const rOld of (sesiones[chatId].rutasOriginales || [])) {
+          try { if (fs.existsSync(rOld)) fs.unlinkSync(rOld); } catch (e) {}
         }
       }
       delete sesiones[chatId];
-      delete preferenciasDiseno[chatId];
-      delete colaAlbum[chatId];
-      await enviar(chatId, `🔄 Sesión limpia. Mándame tus fotos o documentos cuando gustes.`);
+      delete colaImagenes[chatId];
+      delete historialChat[chatId];
+      await enviar(chatId, '🔄 Pedido cancelado y sesión limpia. Cuando gustes puedes enviarme otro archivo. 😊');
       return;
     }
 
-    // 1. SI EL CLIENTE ENVÍA UN ARCHIVO O IMAGEN
+    // 1. SI EL CLIENTE ENVIA UN DOCUMENTO O IMAGEN
     if (msg.hasMedia) {
       const rawMime = (msg._data && msg._data.mimetype) || msg.mimetype || '';
       const rawFile = (msg._data && msg._data.filename) || msg.filename || '';
-      const esImagenDirecta = msg.type === 'image' || rawMime.includes('image') || /\\.(jpg|jpeg|png|webp)$/i.test(rawFile);
+      const esImagenDirecta = msg.type === 'image' || rawMime.includes('image') || /\.(jpg|jpeg|png|webp)$/i.test(rawFile);
 
-      // Si es una IMAGEN: encolar primero (antes de descargar) para agrupar varias fotos sin condiciones de carrera
       if (esImagenDirecta) {
-        const esPrimeraDelLote = !colaAlbum[chatId];
-        if (esPrimeraDelLote) {
-          colaAlbum[chatId] = { mensajes: [], texto: '', timer: null };
+        if (!colaImagenes[chatId]) {
+          colaImagenes[chatId] = { mensajes: [], texto: '', timer: null };
         }
-        colaAlbum[chatId].mensajes.push(msg);
-        if (texto) colaAlbum[chatId].texto += ' ' + texto;
+        colaImagenes[chatId].mensajes.push(msg);
+        if (texto) colaImagenes[chatId].texto += ' ' + texto;
 
-        if (esPrimeraDelLote) {
-          await enviar(chatId, `⏳ _Recibiendo imagen(es) y armando tu vista previa..._`);
-        }
-
-        if (colaAlbum[chatId].timer) clearTimeout(colaAlbum[chatId].timer);
-        colaAlbum[chatId].timer = setTimeout(() => procesarAlbumImagenes(chatId), 2600);
+        if (colaImagenes[chatId].timer) clearTimeout(colaImagenes[chatId].timer);
+        colaImagenes[chatId].timer = setTimeout(() => procesarLoteImagenesSimple(chatId), 1800);
         return;
       }
 
-      // Si es un documento (PDF, Word, PowerPoint, Excel)
       const media = await descargarArchivoSeguro(msg);
       if (!media || !media.data) {
-        await enviar(chatId, `⚠️ No se pudo descargar tu archivo, ¿me lo reenvías porfa?`);
+        await enviar(chatId, '⚠️ No pude descargar tu archivo, ¿me lo podrías reenviar por favor?');
         return;
       }
 
       const infoTipo = detectarTipoArchivo(media.mimetype, media.filename);
       if (!infoTipo) {
-        await enviar(chatId, `⚠️ Envíame tu archivo en *PDF, Word, PowerPoint, Excel o Foto (JPG/PNG)*.`);
+        await enviar(chatId, '⚠️ Por favor envíame tu archivo en formato *PDF, Word, PowerPoint, Excel o Imagen (JPG/PNG)*.');
         return;
       }
 
-      // Si mandó una imagen como documento adjunto
       if (infoTipo.categoria === 'imagen') {
-        if (!colaAlbum[chatId]) colaAlbum[chatId] = { mensajes: [], texto: '', timer: null };
-        colaAlbum[chatId].mensajes.push(msg);
-        if (texto) colaAlbum[chatId].texto += ' ' + texto;
-        if (colaAlbum[chatId].timer) clearTimeout(colaAlbum[chatId].timer);
-        colaAlbum[chatId].timer = setTimeout(() => procesarAlbumImagenes(chatId), 1500);
+        if (!colaImagenes[chatId]) colaImagenes[chatId] = { mensajes: [], texto: '', timer: null };
+        colaImagenes[chatId].mensajes.push(msg);
+        if (texto) colaImagenes[chatId].texto += ' ' + texto;
+        if (colaImagenes[chatId].timer) clearTimeout(colaImagenes[chatId].timer);
+        colaImagenes[chatId].timer = setTimeout(() => procesarLoteImagenesSimple(chatId), 1200);
         return;
       }
 
+      // DOCUMENTOS (PDF / WORD / EXCEL / POWERPOINT / TXT) -> SE SALTA TAMANO Y SE ASUME 1 COPIA
       const idTemp = Date.now().toString().slice(-6);
-      const rutaOrig = path.join(RUTA_ARCHIVOS, `orig_${idTemp}${infoTipo.ext}`);
+      const rutaOrig = path.join(RUTA_ARCHIVOS, 'orig_' + idTemp + infoTipo.ext);
       fs.writeFileSync(rutaOrig, Buffer.from(media.data, 'base64'));
 
       let rutaPdfFinal = rutaOrig;
       if (infoTipo.categoria === 'office') {
-        await enviar(chatId, `⏳ _Convirtiendo tu ${infoTipo.etiqueta} y calculando hojas..._`);
+        await enviar(chatId, '⏳ _Recibiendo tu ' + infoTipo.etiqueta + ' y calculando páginas..._');
         const conv = await convertirOfficeAPdf(rutaOrig, RUTA_ARCHIVOS);
         try { fs.unlinkSync(rutaOrig); } catch (e) {}
         if (!conv) {
-          await enviar(chatId, `⚠️ No pude abrir ese ${infoTipo.etiqueta}. ¿Podrías guardarlo como PDF y enviármelo?`);
+          await enviar(chatId, '⚠️ No pude convertir ese ' + infoTipo.etiqueta + '. ¿Podrías guardarlo como PDF y enviármelo por favor?');
           return;
         }
-        rutaPdfFinal = path.join(RUTA_ARCHIVOS, `temp_${idTemp}.pdf`);
+        rutaPdfFinal = path.join(RUTA_ARCHIVOS, 'temp_' + idTemp + '.pdf');
         fs.renameSync(conv, rutaPdfFinal);
       }
 
@@ -1331,27 +1565,39 @@ async function procesarMensaje(msg) {
 
       const tinta = await analizarTintaPDF(rutaPdfFinal, pagsFallback);
 
-      if (sesiones[chatId] && sesiones[chatId].archivo && fs.existsSync(sesiones[chatId].archivo)) {
-        try { fs.unlinkSync(sesiones[chatId].archivo); } catch (e) {}
+      if (sesiones[chatId]) {
+        try { if (sesiones[chatId].archivo && fs.existsSync(sesiones[chatId].archivo)) fs.unlinkSync(sesiones[chatId].archivo); } catch (e) {}
+        for (const rOld of (sesiones[chatId].rutasOriginales || [])) {
+          try { if (fs.existsSync(rOld)) fs.unlinkSync(rOld); } catch (e) {}
+        }
       }
 
+      const opcDoc = detectarCopiasYRangoOpcional(texto);
       sesiones[chatId] = {
-        esImagenEditable: false,
+        esImagen: false,
         archivo: rutaPdfFinal,
         paginas: tinta.paginas,
+        paginasTotalesArchivo: tinta.paginas,
+        detallesPorPagina: tinta.detallesPorPagina,
         etiqueta: infoTipo.etiqueta,
         costoBN: tinta.totalBNPorJuego,
         costoColor: tinta.totalColorPorJuego,
         resumenColor: tinta.resumenNiveles,
-        modo: null,
-        copias: null
+        rangoPaginas: null,
+        dobleCara: false,
+        modo: detectarModoImpresion(texto, false),
+        copias: opcDoc.copias || 1
       };
+      if (opcDoc.rango) aplicarRangoPaginasASesion(sesiones[chatId], opcDoc.rango);
 
-      const resIA = await consultarIA(chatId, texto || `Acabo de enviar un ${infoTipo.etiqueta}`, sesiones[chatId], true);
-      if (resIA.modo) sesiones[chatId].modo = resIA.modo;
-      if (resIA.copias) sesiones[chatId].copias = resIA.copias;
+      if (sesiones[chatId].modo) {
+        await finalizarOrden(chatId, sesiones[chatId]);
+        return;
+      }
 
-      if (resIA.listo && sesiones[chatId].modo && sesiones[chatId].copias) {
+      const resIA = await consultarIA(chatId, texto || ('Acabo de enviar un ' + infoTipo.etiqueta), sesiones[chatId], true);
+
+      if (resIA.listo && sesiones[chatId].modo) {
         await finalizarOrden(chatId, sesiones[chatId]);
         return;
       }
@@ -1360,81 +1606,34 @@ async function procesarMensaje(msg) {
       return;
     }
 
-    // 2. SI EL CLIENTE ENVÍA TEXTO
+    // 2. SI EL CLIENTE ENVIA TEXTO
     if (texto.length > 0) {
-      // Si el cliente escribe mientras todavía se están recibiendo sus fotos en colaAlbum, guardamos su instrucción en colaAlbum
-      if (colaAlbum[chatId]) {
-        colaAlbum[chatId].texto += ' ' + texto;
+      if (colaImagenes[chatId]) {
+        colaImagenes[chatId].texto += ' ' + texto;
+        return;
+      }
+
+      if (!sesiones[chatId] && detectarConsultaProductoAjeno(texto)) {
+        ultimoClienteMostrador = chatId;
+        await enviar(chatId, 'Este número es exclusivo para recibir archivos de impresión automática 😊, pero ya le pasé tu pregunta al encargado en mostrador para que te confirme enseguida.');
+        if (config.grupoCaja) {
+          const numLimpio = chatId.replace('@c.us', '');
+          await enviar(
+            config.grupoCaja,
+            '🙋‍♂️ *CONSULTA EN MOSTRADOR*\n' +
+            '• *Cliente:* +' + numLimpio + '\n' +
+            '• *Preguntó:* "' + texto + '"\n\n' +
+            '👉 Para responderle desde aquí escribe:\n`!r Tu respuesta aquí`'
+          );
+        }
         return;
       }
 
       const sesion = sesiones[chatId] || null;
-
-      // Si tiene una sesión de fotos activa con imágenes reales ya cargadas
-      if (sesion && sesion.esImagenEditable && sesion.imagenes && sesion.imagenes.length > 0) {
-        const cambioLocal = detectarCambiosEdicionLocal(texto, sesion.edicion);
-        const resIA = await consultarIA(chatId, texto, sesion, false);
-
-        let aplicarEdicion = cambioLocal.huboCambio;
-        if (resIA.edicion && resIA.edicion.aplicar) {
-          aplicarEdicion = true;
-          const edIA = resIA.edicion;
-          if (edIA.layout) cambioLocal.edicion.layout = edIA.layout;
-          if (edIA.orientacion) cambioLocal.edicion.orientacion = edIA.orientacion;
-          if (edIA.tamanoPct) cambioLocal.edicion.tamanoPct = edIA.tamanoPct;
-          if (typeof edIA.rotarGrados === 'number' && edIA.rotarGrados > 0) {
-            cambioLocal.edicion.rotacion = (cambioLocal.edicion.rotacion + edIA.rotarGrados) % 360;
-          }
-        }
-
-        if (aplicarEdicion) {
-          await enviar(chatId, `🎨 _Aplicando ajuste y generando tu vista previa..._`);
-          sesion.edicion = cambioLocal.edicion;
-          const idBase = Date.now().toString().slice(-6);
-          const nuevoRender = await renderizarImagenesConVistaPrevia(sesion.imagenes, sesion.edicion, idBase);
-          if (nuevoRender.ok) {
-            if (sesion.archivo && fs.existsSync(sesion.archivo)) { try { fs.unlinkSync(sesion.archivo); } catch (e) {} }
-            if (sesion.rutaPrevia && fs.existsSync(sesion.rutaPrevia)) { try { fs.unlinkSync(sesion.rutaPrevia); } catch (e) {} }
-            sesion.archivo = nuevoRender.rutaPdf;
-            sesion.rutaPrevia = nuevoRender.rutaPreviaJpg;
-
-            const tinta = await analizarTintaPDF(sesion.archivo, 1);
-            sesion.costoBN = tinta.totalBNPorJuego;
-            sesion.costoColor = tinta.totalColorPorJuego;
-            sesion.resumenColor = tinta.resumenNiveles;
-
-            const cap = `✨ *Así queda con el ajuste*\n` +
-                        `💰 *B/N:* $${sesion.costoBN.toFixed(2)} | *Color:* $${sesion.costoColor.toFixed(2)}\n\n` +
-                        `¿Te gusta así para imprimirlo o le movemos otra cosa? (Dime *B/N o Color* y *cuántas copias*)`;
-            await enviarVistaPrevia(chatId, sesion.rutaPrevia, cap);
-            return;
-          }
-        }
-
-        if (resIA.modo) sesion.modo = resIA.modo;
-        if (resIA.copias) sesion.copias = resIA.copias;
-
-        if ((resIA.listo || (sesion.modo && sesion.copias)) && sesion.archivo && fs.existsSync(sesion.archivo)) {
-          await finalizarOrden(chatId, sesion);
-          return;
-        }
-
-        await enviar(chatId, resIA.respuesta);
-        return;
-      }
-
-      // Conversación general o antes de subir archivos
       const resIA = await consultarIA(chatId, texto, sesion, false);
 
-      // Si el cliente pidió "una en cada esquina" o "collage" antes de enviar las fotos, guardamos su preferencia sin crear una sesión vacía
-      if (!sesion && (resIA.layoutPreferido || /(esquina|collage)/.test(tLow))) {
-        preferenciasDiseno[chatId] = /(esquina)/.test(tLow) ? 'esquinas' : 'collage_2x2';
-      }
-
       if (sesion && sesion.archivo && fs.existsSync(sesion.archivo)) {
-        if (resIA.modo) sesion.modo = resIA.modo;
-        if (resIA.copias) sesion.copias = resIA.copias;
-        if (resIA.listo || (sesion.modo && sesion.copias)) {
+        if (resIA.listo && sesion.modo && (!sesion.esImagen || sesion.tamano)) {
           await finalizarOrden(chatId, sesion);
           return;
         }
@@ -1449,7 +1648,7 @@ async function procesarMensaje(msg) {
 
 async function finalizarOrden(chatId, sesion) {
   if (!sesion || !sesion.archivo || !fs.existsSync(sesion.archivo)) {
-    await enviar(chatId, `⚠️ Primero envíame las fotos o el archivo que deseas imprimir por favor.`);
+    await enviar(chatId, '⚠️ Primero envíame el archivo o imagen que deseas imprimir por favor.');
     return;
   }
 
@@ -1457,54 +1656,63 @@ async function finalizarOrden(chatId, sesion) {
   const copias = sesion.copias || 1;
   const costoPorJuego = modo === 'Blanco y Negro' ? sesion.costoBN : sesion.costoColor;
   const totalHojas = sesion.paginas * copias;
-  const totalPrecio = costoPorJuego * copias;
+  const totalPrecio = Number((costoPorJuego * copias).toFixed(2));
 
   let pin;
   do {
     pin = Math.floor(1000 + Math.random() * 9000).toString();
   } while (ordenes[pin]);
 
-  const rutaFinal = path.join(RUTA_ARCHIVOS, `${pin}_impresion.pdf`);
+  const rutaFinal = path.join(RUTA_ARCHIVOS, pin + '_impresion.pdf');
   fs.renameSync(sesion.archivo, rutaFinal);
-  if (sesion.rutaPrevia && fs.existsSync(sesion.rutaPrevia)) {
-    try { fs.unlinkSync(sesion.rutaPrevia); } catch (e) {}
-  }
-  if (sesion.imagenes) {
-    for (const p of sesion.imagenes) { try { fs.unlinkSync(p); } catch (e) {} }
-  }
 
   ordenes[pin] = {
     pin,
     cliente: chatId,
     archivo: rutaFinal,
+    rutasOriginales: sesion.rutasOriginales || null,
     etiqueta: sesion.etiqueta,
+    tamano: sesion.esImagen ? (sesion.tamano || 'completa') : null,
     paginas: sesion.paginas,
+    rangoPaginas: sesion.rangoPaginas || null,
+    dobleCara: !!sesion.dobleCara,
     copias,
     totalHojas,
     modo,
-    detalleTinta: modo === 'Color' ? sesion.resumenColor : `$${PRECIO_BN.toFixed(2)} c/u`,
+    detalleTinta: modo === 'Color' ? sesion.resumenColor : ('$' + PRECIO_BN.toFixed(2) + ' c/u'),
     total: totalPrecio,
-    fecha: new Date().toLocaleString('es-MX')
+    fecha: new Date().toLocaleString('es-MX', { timeZone: 'America/Mazatlan' })
   };
   guardarOrdenes();
   delete sesiones[chatId];
   delete historialChat[chatId];
 
-  const msgCliente = `✅ *¡Listo! Pedido registrado*\n` +
-    `• *Trabajo:* ${sesion.etiqueta} (${sesion.paginas} hoja × ${copias} copia/s en *${modo}*)\n` +
-    `💰 *Total a pagar:* *$${totalPrecio.toFixed(2)} MXN*\n\n` +
-    `🔢 *CÓDIGO DE CAJA:* *${pin}*\n` +
-    `_(Dilo en mostrador al pagar para que salgan tus hojas)_`;
+  const infoExtra = [
+    sesion.esImagen && sesion.tamano ? NOMBRES_TAMANO[sesion.tamano] : null,
+    sesion.modoEscaner ? 'Modo Escáner' : null,
+    sesion.rangoPaginas ? ('Págs: ' + sesion.rangoPaginas) : null,
+    sesion.dobleCara ? 'Doble cara' : null
+  ].filter(Boolean).join(' | ');
+
+  const msgCliente =
+    '✅ *¡Listo! Tu pedido quedó registrado*\n' +
+    '• *Archivo:* ' + sesion.etiqueta + ' (' + sesion.paginas + ' pág × ' + copias + ' copia/s = *' + totalHojas + ' hoja/s*)\n' +
+    '• *Modo:* ' + modo + (infoExtra ? (' _(' + infoExtra + ')_') : '') + '\n' +
+    '💰 *Total a pagar:* *$' + totalPrecio.toFixed(2) + ' MXN*\n\n' +
+    '🔢 *TU CÓDIGO DE IMPRESIÓN:* *' + pin + '*\n' +
+    '_(Menciónalo en caja al pagar para liberar tus impresiones)_';
 
   await enviar(chatId, msgCliente);
 
   if (config.grupoCaja) {
     try {
-      await enviar(config.grupoCaja,
-        `🔔 *PEDIDO #${pin}* | *${modo}*\n` +
-        `📄 ${sesion.etiqueta}: ${sesion.paginas} pág × ${copias} copia(s)\n` +
-        `💰 *COBRAR: $${totalPrecio.toFixed(2)} MXN*\n` +
-        `👉 _Envía *${pin}* para imprimir._`
+      await enviar(
+        config.grupoCaja,
+        '🔔 *NUEVO PEDIDO EN CAJA #' + pin + '*\n\n' +
+        '📄 *Trabajo:* ' + sesion.etiqueta + ' (' + sesion.paginas + ' pág × ' + copias + ' copia/s = *' + totalHojas + ' hoja/s*)\n' +
+        '🎨 *Modo:* ' + modo + (infoExtra ? (' (' + infoExtra + ')') : '') + '\n' +
+        '💰 *COBRAR: $' + totalPrecio.toFixed(2) + ' MXN*\n\n' +
+        '🖨️ _Envía *' + pin + '* en este grupo para liberar la impresión._'
       );
     } catch (e) {}
   }
@@ -1518,9 +1726,3 @@ client.on('message_create', (msg) => {
 });
 
 client.initialize();
-"""
-
-with open("bot.js", "w", encoding="utf-8") as f:
-    f.write(bot_v6_code)
-
-print("bot.js v6 generated successfully. Size:", len(bot_v6_code))
