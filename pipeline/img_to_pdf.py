@@ -1,4 +1,4 @@
-import sys, os, json, io, base64, zipfile, re, shutil, subprocess
+import sys, os, json, io, base64, zipfile, re, shutil, subprocess, tempfile, glob, time
 from PIL import Image, ImageOps, ImageEnhance, ImageFilter
 
 def aplicar_filtro_escaner(im):
@@ -17,7 +17,8 @@ def detectar_si_parece_documento_o_tramite(im):
         claros = sum(hist[200:]) / total
         oscuros = sum(hist[:75]) / total
         return claros > 0.38 and oscuros > 0.015
-    except Exception:
+    except Exception as exc_mq:
+        sys.stderr.write(f"[maquetar_pdf_cm] ERROR: {exc_mq}\n")
         return False
 
 def mejorar_nitidez_impresion(im, factor_escala=1.0, es_credencial=False, forzar_hd=False):
@@ -32,9 +33,12 @@ def mejorar_nitidez_impresion(im, factor_escala=1.0, es_credencial=False, forzar
             im = im.filter(ImageFilter.UnsharpMask(radius=1.1, percent=135, threshold=2))
     return im
 
-def redimensionar_con_super_nitidez(im, target_w, target_h, resample_mode, es_credencial=False, forzar_hd=False):
+def redimensionar_con_super_nitidez(im, target_w, target_h, resample_mode, es_credencial=False, forzar_hd=False, modo_rapido=False):
     w0, h0 = max(1, im.width), max(1, im.height)
     factor = max(target_w / float(w0), target_h / float(h0))
+    if modo_rapido and not es_credencial:
+        im_out = im.resize((target_w, target_h), resample_mode)
+        return im_out.filter(ImageFilter.UnsharpMask(radius=1.1, percent=125, threshold=2))
     # Si la imagen original es pequena (ej. captura o WhatsApp comprimido) y sube > 1.6x, escalar en 2 pasos con enfoque intermedio
     if factor > 1.65:
         mid_w, mid_h = max(1, int(w0 * (factor ** 0.5))), max(1, int(h0 * (factor ** 0.5)))
@@ -44,6 +48,47 @@ def redimensionar_con_super_nitidez(im, target_w, target_h, resample_mode, es_cr
     else:
         im_out = im.resize((target_w, target_h), resample_mode)
     return mejorar_nitidez_impresion(im_out, factor_escala=factor, es_credencial=es_credencial, forzar_hd=forzar_hd)
+
+def recortar_margen_blanco_imagen(im, max_recorte_pct=0.26):
+    W_orig, H_orig = im.size
+    if W_orig < 80 or H_orig < 80:
+        return im
+    escala = 360.0 / max(W_orig, H_orig)
+    w, h = max(40, int(W_orig * escala)), max(40, int(H_orig * escala))
+    bilinear = getattr(Image, "Resampling", Image).BILINEAR
+    small = im.resize((w, h), bilinear).convert("RGB")
+    px = small.load()
+    def es_blanco(p):
+        return p[0] >= 242 and p[1] >= 242 and p[2] >= 242
+    top, bottom, left, right = 0, h - 1, 0, w - 1
+    lim_h, lim_w = int(h * max_recorte_pct), int(w * max_recorte_pct)
+    while top < lim_h:
+        no_blancos = sum(1 for x in range(w) if not es_blanco(px[x, top]))
+        if no_blancos > max(1, int(w * 0.015)): break
+        top += 1
+    while bottom > h - 1 - lim_h and bottom > top + 20:
+        no_blancos = sum(1 for x in range(w) if not es_blanco(px[x, bottom]))
+        if no_blancos > max(1, int(w * 0.015)): break
+        bottom -= 1
+    while left < lim_w:
+        no_blancos = sum(1 for y in range(top, bottom + 1) if not es_blanco(px[left, y]))
+        if no_blancos > max(1, int((bottom - top + 1) * 0.015)): break
+        left += 1
+    while right > w - 1 - lim_w and right > left + 20:
+        no_blancos = sum(1 for y in range(top, bottom + 1) if not es_blanco(px[right, y]))
+        if no_blancos > max(1, int((bottom - top + 1) * 0.015)): break
+        right -= 1
+    if top == 0 and left == 0 and bottom == h - 1 and right == w - 1:
+        return im
+    inset_x = max(1, int(W_orig / float(w))) if (left > 0 or right < w - 1) else 0
+    inset_y = max(1, int(H_orig / float(h))) if (top > 0 or bottom < h - 1) else 0
+    x1 = max(0, int((left / float(w)) * W_orig) + (inset_x if left > 0 else 0))
+    y1 = max(0, int((top / float(h)) * H_orig) + (inset_y if top > 0 else 0))
+    x2 = min(W_orig, int(((right + 1) / float(w)) * W_orig) - (inset_x if right < w - 1 else 0))
+    y2 = min(H_orig, int(((bottom + 1) / float(h)) * H_orig) - (inset_y if bottom < h - 1 else 0))
+    if x2 - x1 > W_orig * 0.40 and y2 - y1 > H_orig * 0.40:
+        return im.crop((x1, y1, x2, y2))
+    return im
 
 def detectar_y_recortar_fondo_pil(im, tenia_caja_ia=False):
     W_orig, H_orig = im.size
@@ -522,8 +567,28 @@ def optimizar_margenes_pdf_excel(ruta_pdf, tamano_papel="carta", forzar_una_hoja
         if not os.path.exists(ruta_pdf):
             return False
         prefijo = ruta_pdf + "_xlpage"
-        subprocess.run(["pdftoppm", "-png", "-r", "300", ruta_pdf, prefijo], timeout=35, check=False)
-        pngs = sorted([os.path.join(os.path.dirname(ruta_pdf), f) for f in os.listdir(os.path.dirname(ruta_pdf)) if f.startswith(os.path.basename(prefijo)) and f.endswith(".png")])
+        pngs = []
+        renderizado_fitz = False
+        try:
+            import fitz
+            doc_xl = fitz.open(ruta_pdf)
+            if 1 <= len(doc_xl) <= 8:
+                for idx_p, pg in enumerate(doc_xl):
+                    pix = pg.get_pixmap(dpi=300, alpha=False)
+                    im_p = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                    ruta_p = f"{prefijo}_{idx_p+1:03d}.png"
+                    im_p.save(ruta_p, "PNG")
+                    pngs.append(ruta_p)
+                renderizado_fitz = True
+            doc_xl.close()
+        except Exception:
+            pngs = []
+            renderizado_fitz = False
+
+        if not renderizado_fitz:
+            subprocess.run(["pdftoppm", "-png", "-r", "300", ruta_pdf, prefijo], timeout=35, check=False)
+            pngs = sorted([os.path.join(os.path.dirname(ruta_pdf), f) for f in os.listdir(os.path.dirname(ruta_pdf)) if f.startswith(os.path.basename(prefijo)) and f.endswith(".png")])
+
         if not pngs or len(pngs) > 8:
             for p in pngs:
                 try: os.remove(p)
@@ -604,7 +669,8 @@ def optimizar_margenes_pdf_excel(ruta_pdf, tamano_papel="carta", forzar_una_hoja
             shutil.move(tmp_out, ruta_pdf)
             return True
         return False
-    except Exception:
+    except Exception as exc_mq:
+        sys.stderr.write(f"[maquetar_pdf_cm] ERROR: {exc_mq}\n")
         return False
 
 EXTENSIONES_PERMITIDAS_ZIP = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf", ".txt", ".csv", ".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -669,7 +735,8 @@ def extraer_archivo_comprimido(ruta_arch, dir_destino):
                 ["unrar", "e", "-y", "-idq", ruta_arch, sub_raw + "/"],
                 ["7z", "e", "-y", f"-o{sub_raw}", ruta_arch],
                 ["unar", "-q", "-f", "-D", "-o", sub_raw, ruta_arch],
-                ["bsdtar", "-xf", ruta_arch, "-C", sub_raw]
+                ["bsdtar", "-xf", ruta_arch, "-C", sub_raw],
+                ["tar", "-xf", ruta_arch, "-C", sub_raw]
             ]
             exito_cmd = False
             for cmd in comandos_rar:
@@ -714,6 +781,14 @@ def verificar_o_desbloquear_pdf(ruta_pdf, password=None, out_pdf=None):
         if not os.path.exists(ruta_pdf):
             return {"ok": False, "encriptado": False}
         if password is None:
+            try:
+                import fitz
+                doc = fitz.open(ruta_pdf)
+                needs = bool(doc.needs_pass)
+                doc.close()
+                return {"ok": True, "encriptado": needs}
+            except Exception:
+                pass
             # Solo verificar si requiere contrasena para abrirse
             try:
                 r_info = subprocess.run(["pdfinfo", ruta_pdf], timeout=8, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -736,6 +811,17 @@ def verificar_o_desbloquear_pdf(ruta_pdf, password=None, out_pdf=None):
         else:
             # Desbloquear con la contrasena proporcionada por el cliente
             destino = out_pdf or (ruta_pdf + "_unlocked.pdf")
+            try:
+                import fitz
+                doc = fitz.open(ruta_pdf)
+                if not doc.needs_pass or doc.authenticate(str(password)):
+                    doc.save(destino)
+                    doc.close()
+                    if os.path.exists(destino) and os.path.getsize(destino) > 100:
+                        return {"ok": True, "desbloqueado": True, "ruta": destino}
+                doc.close()
+            except Exception:
+                pass
             # Intento 1: qpdf
             try:
                 r_q = subprocess.run(["qpdf", f"--password={password}", "--decrypt", ruta_pdf, destino], timeout=15, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -761,6 +847,363 @@ def verificar_o_desbloquear_pdf(ruta_pdf, password=None, out_pdf=None):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+def generar_vista_previa_pdf_nativa(in_pdf, out_jpg, gris=False, max_pags=8):
+    try:
+        if not in_pdf or not os.path.exists(in_pdf):
+            return False
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        hojas = []
+        try:
+            import fitz
+            doc = fitz.open(in_pdf)
+            lim = min(len(doc), max(1, int(max_pags or 8)))
+            for i in range(lim):
+                pix = doc[i].get_pixmap(dpi=130, alpha=False)
+                im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                if gris:
+                    im = ImageOps.grayscale(im).convert("RGB")
+                hojas.append(ImageOps.expand(im, border=3, fill=(180, 184, 190)))
+            doc.close()
+        except Exception:
+            hojas = []
+        if not hojas:
+            return False
+        if len(hojas) == 1:
+            canvas = ImageOps.expand(hojas[0], border=18, fill=(238, 240, 243))
+            canvas.save(out_jpg, "JPEG", quality=88)
+        else:
+            cols = 2
+            rows = (len(hojas) + 1) // 2
+            tw = max(h.width for h in hojas)
+            th = max(h.height for h in hojas)
+            pad = 22
+            cw = cols * tw + (cols + 1) * pad
+            ch = rows * th + (rows + 1) * pad
+            canvas = Image.new("RGB", (cw, ch), (235, 238, 242))
+            for idx, h in enumerate(hojas):
+                r = idx // cols
+                c = idx % cols
+                x = pad + c * (tw + pad) + (tw - h.width) // 2
+                y = pad + r * (th + pad) + (th - h.height) // 2
+                canvas.paste(h, (x, y))
+            if canvas.width > 1600:
+                sc = 1600.0 / canvas.width
+                canvas = canvas.resize((1600, int(canvas.height * sc)), resample)
+            canvas.save(out_jpg, "JPEG", quality=86)
+        return os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 100
+    except Exception as exc_mq:
+        sys.stderr.write(f"[maquetar_pdf_cm] ERROR: {exc_mq}\n")
+        return False
+
+def _calcular_grid_nup_optimo(k, W_pt, H_pt, sw, sh, pad_pt, gap_pt):
+    mejor = (1, k)
+    mejor_area = -1.0
+    avail_w = max(20.0, W_pt - 2.0 * pad_pt)
+    avail_h = max(20.0, H_pt - 2.0 * pad_pt)
+    for cols in range(1, min(k, 6) + 1):
+        rows = (k + cols - 1) // cols
+        cw = (avail_w - gap_pt * (cols - 1)) / float(cols)
+        ch = (avail_h - gap_pt * (rows - 1)) / float(rows)
+        if cw <= 5 or ch <= 5:
+            continue
+        sc = min(cw / max(1.0, sw), ch / max(1.0, sh))
+        area = (sw * sc) * (sh * sc)
+        if area > mejor_area:
+            mejor_area = area
+            mejor = (cols, rows)
+    return mejor
+
+def maquetar_pdf_medidas_y_nup(data):
+    try:
+        import fitz
+        PT_CM = 72.0 / 2.54
+        W_CARTA_CM, H_CARTA_CM = 21.59, 27.94
+        in_pdf = data.get("in_pdf")
+        img_paths = data.get("imagenes") or []
+        out_pdf = data["out_pdf"]
+        medida_global = data.get("medida_global")
+        medidas_por_pag = data.get("medidas_por_pagina") or {}
+        modos_por_pag = data.get("modos_por_pagina") or {}
+        nup_raw = data.get("nup")
+        nup = 0 if str(nup_raw).lower() in ("0", "todas", "todo_en_una") else int(nup_raw or 1)
+        separar_hojas = bool(data.get("separar_hojas", False))
+        sin_margenes = bool(data.get("sin_margenes", False))
+        orientacion = data.get("orientacion")
+        escaner = bool(data.get("escaner", False))
+        escala_pct = float(data.get("escala_pct") or 100.0)
+        resample_mode = getattr(Image, "Resampling", Image).LANCZOS
+
+        src_doc = None
+        items = []
+        if in_pdf and os.path.exists(in_pdf):
+            src_doc = fitz.open(in_pdf)
+            for idx in range(len(src_doc)):
+                items.append(("pdf", idx))
+        elif img_paths:
+            for p in img_paths:
+                if p and os.path.exists(p):
+                    items.append(("img", p))
+        if not items:
+            if src_doc:
+                src_doc.close()
+            return False
+
+        doc_out = fitz.open()
+
+        def obtener_dim_item(t_it, r_it):
+            if t_it == "pdf":
+                rc = src_doc[r_it].rect
+                return max(1.0, rc.width), max(1.0, rc.height)
+            im_tmp = ImageOps.exif_transpose(Image.open(r_it))
+            w_i, h_i = im_tmp.size
+            im_tmp.close()
+            return float(max(1, w_i)), float(max(1, h_i))
+
+        def dibujar_item(p_out, rect_box, t_it, r_it, idx_1b, rotar90=False, recortar_blanco=False, llenar_caja=False):
+            modo_ind = str(modos_por_pag.get(str(idx_1b)) or "").lower()
+            es_bn = modo_ind in ("bn", "b/n", "gris", "blanco y negro")
+            sc_extra = max(0.1, min(1.0, escala_pct / 100.0))
+            if sc_extra < 0.999:
+                cx = (rect_box.x0 + rect_box.x1) * 0.5
+                cy = (rect_box.y0 + rect_box.y1) * 0.5
+                hw = rect_box.width * 0.5 * sc_extra
+                hh = rect_box.height * 0.5 * sc_extra
+                rect_box = fitz.Rect(cx - hw, cy - hh, cx + hw, cy + hh)
+
+            if t_it == "pdf" and not escaner and not es_bn and not recortar_blanco and not llenar_caja:
+                try:
+                    sp = src_doc[r_it]
+                    sw, sh = max(1.0, sp.rect.width), max(1.0, sp.rect.height)
+                    eff_w, eff_h = (sh, sw) if rotar90 else (sw, sh)
+                    sc = min(rect_box.width / eff_w, rect_box.height / eff_h)
+                    dw, dh = eff_w * sc, eff_h * sc
+                    sub_r = fitz.Rect(
+                        rect_box.x0 + (rect_box.width - dw) * 0.5,
+                        rect_box.y0 + (rect_box.height - dh) * 0.5,
+                        rect_box.x0 + (rect_box.width + dw) * 0.5,
+                        rect_box.y0 + (rect_box.height + dh) * 0.5,
+                    )
+                    p_out.show_pdf_page(sub_r, src_doc, r_it, rotate=(90 if rotar90 else 0), keep_proportion=True)
+                    return
+                except Exception as exc_vec:
+                    sys.stderr.write(f"[maquetar_pdf_cm] show_pdf_page fallback p={r_it+1}: {exc_vec}\n")
+
+            if t_it == "pdf":
+                pix = src_doc[r_it].get_pixmap(dpi=250, alpha=False)
+                im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            else:
+                im = ImageOps.exif_transpose(Image.open(r_it)).convert("RGB")
+            if recortar_blanco:
+                im = recortar_margen_blanco_imagen(im, 0.24)
+            if rotar90:
+                im = im.rotate(90, expand=True)
+            if escaner:
+                im = aplicar_filtro_escaner(im)
+            else:
+                im = mejorar_nitidez_impresion(im, factor_escala=1.06)
+            if es_bn:
+                im = ImageOps.grayscale(im).convert("RGB")
+
+            target_px_w = max(60, int((rect_box.width / 72.0) * 300.0))
+            target_px_h = max(60, int((rect_box.height / 72.0) * 300.0))
+            if llenar_caja:
+                im_fit = ImageOps.fit(im, (target_px_w, target_px_h), method=resample_mode)
+                sub_r = rect_box
+            else:
+                sc = min(rect_box.width / max(1.0, float(im.width)), rect_box.height / max(1.0, float(im.height)))
+                dw, dh = im.width * sc, im.height * sc
+                nw_px = max(40, int((dw / 72.0) * 300.0))
+                nh_px = max(40, int((dh / 72.0) * 300.0))
+                im_fit = im.resize((nw_px, nh_px), resample_mode)
+                sub_r = fitz.Rect(
+                    rect_box.x0 + (rect_box.width - dw) * 0.5,
+                    rect_box.y0 + (rect_box.height - dh) * 0.5,
+                    rect_box.x0 + (rect_box.width + dw) * 0.5,
+                    rect_box.y0 + (rect_box.height + dh) * 0.5,
+                )
+            buf = io.BytesIO()
+            im_fit.save(buf, format="JPEG", quality=94, subsampling=0)
+            p_out.insert_image(sub_r, stream=buf.getvalue())
+            buf.close()
+            im_fit.close()
+            im.close()
+
+        tiene_medidas = (isinstance(medida_global, dict) and medida_global.get("ancho_cm") and medida_global.get("alto_cm")) or any(
+            isinstance(v, dict) and v.get("ancho_cm") and v.get("alto_cm") for v in medidas_por_pag.values()
+        )
+
+        def flush_cola_cm(cola):
+            if not cola:
+                return
+            pad_pt = (0.15 if sin_margenes else 0.70) * PT_CM
+            gap_pt = (0.15 if sin_margenes else 0.45) * PT_CM
+            pend = list(cola)
+            while pend:
+                w0_cm, h0_cm = pend[0][3], pend[0][4]
+                usar_horiz = (orientacion == "horizontal") or (
+                    orientacion != "vertical" and w0_cm > (W_CARTA_CM + 0.02) and w0_cm <= (H_CARTA_CM + 0.05) and h0_cm <= (W_CARTA_CM + 0.05)
+                )
+                W_PT = (H_CARTA_CM if usar_horiz else W_CARTA_CM) * PT_CM
+                H_PT = (W_CARTA_CM if usar_horiz else H_CARTA_CM) * PT_CM
+
+                if separar_hojas:
+                    it_1 = pend.pop(0)
+                    idx_1b, t_it, r_it, wc, hc, rot90, llenar_c = it_1
+                    w_pt = min(W_PT, max(5.0, wc * PT_CM))
+                    h_pt = min(H_PT, max(5.0, hc * PT_CM))
+                    p_out = doc_out.new_page(width=W_PT, height=H_PT)
+                    x0 = (W_PT - w_pt) * 0.5
+                    y0 = (H_PT - h_pt) * 0.5
+                    r_box = fitz.Rect(x0, y0, x0 + w_pt, y0 + h_pt)
+                    dibujar_item(p_out, r_box, t_it, r_it, idx_1b, rotar90=rot90, recortar_blanco=sin_margenes, llenar_caja=llenar_c)
+                    if wc < (W_CARTA_CM - 0.6) or hc < (H_CARTA_CM - 0.6):
+                        p_out.draw_rect(r_box, color=(0.78, 0.81, 0.85), width=0.5)
+                    continue
+
+                avail_w = max(10.0, W_PT - 2.0 * pad_pt)
+                avail_h = max(10.0, H_PT - 2.0 * pad_pt)
+                filas = []
+                used_h = 0.0
+                while pend:
+                    cand = pend[0]
+                    w_pt = min(W_PT, max(5.0, cand[3] * PT_CM))
+                    h_pt = min(H_PT, max(5.0, cand[4] * PT_CM))
+                    if not filas:
+                        filas.append([(pend.pop(0), w_pt, h_pt)])
+                        used_h = h_pt
+                    else:
+                        cur_rw = sum(x[1] for x in filas[-1]) + gap_pt * len(filas[-1])
+                        old_rh = max(x[2] for x in filas[-1])
+                        new_rh = max(old_rh, h_pt)
+                        delta_h = new_rh - old_rh
+                        if (cur_rw + w_pt <= avail_w + 0.6) and (used_h + delta_h <= avail_h + 0.6):
+                            filas[-1].append((pend.pop(0), w_pt, h_pt))
+                            used_h += delta_h
+                        elif (w_pt <= avail_w + 0.6) and (used_h + gap_pt + h_pt <= avail_h + 0.6):
+                            filas.append([(pend.pop(0), w_pt, h_pt)])
+                            used_h += gap_pt + h_pt
+                        else:
+                            break
+
+                p_out = doc_out.new_page(width=W_PT, height=H_PT)
+                total_h = sum(max(x[2] for x in f) for f in filas) + gap_pt * max(0, len(filas) - 1)
+                y_cur = max(0.0, (H_PT - total_h) * 0.5)
+                for fila in filas:
+                    row_h = max(x[2] for x in fila)
+                    row_w = sum(x[1] for x in fila) + gap_pt * max(0, len(fila) - 1)
+                    x_cur = max(0.0, (W_PT - row_w) * 0.5)
+                    for it_t, w_pt, h_pt in fila:
+                        idx_1b, t_it, r_it, wc, hc, rot90, llenar_c = it_t
+                        yb = y_cur + (row_h - h_pt) * 0.5
+                        r_box = fitz.Rect(x_cur, yb, x_cur + w_pt, yb + h_pt)
+                        dibujar_item(p_out, r_box, t_it, r_it, idx_1b, rotar90=rot90, recortar_blanco=sin_margenes, llenar_caja=llenar_c)
+                        if wc < (W_CARTA_CM - 0.6) or hc < (H_CARTA_CM - 0.6):
+                            p_out.draw_rect(r_box, color=(0.78, 0.81, 0.85), width=0.5)
+                        x_cur += w_pt + gap_pt
+                    y_cur += row_h + gap_pt
+
+        if tiene_medidas:
+            cola_cm = []
+            for idx_0, (t_it, r_it) in enumerate(items):
+                idx_1b = idx_0 + 1
+                if str(idx_1b) in medidas_por_pag:
+                    v_p = medidas_por_pag[str(idx_1b)]
+                    regla = v_p if (isinstance(v_p, dict) and v_p.get("ancho_cm") and v_p.get("alto_cm")) else None
+                else:
+                    regla = medida_global if (isinstance(medida_global, dict) and medida_global.get("ancho_cm") and medida_global.get("alto_cm")) else None
+
+                if regla is None:
+                    flush_cola_cm(cola_cm)
+                    cola_cm = []
+                    if t_it == "pdf" and not escaner and not orientacion and not sin_margenes and not modos_por_pag.get(str(idx_1b)) and abs(escala_pct - 100.0) < 0.5:
+                        doc_out.insert_pdf(src_doc, from_page=r_it, to_page=r_it)
+                    else:
+                        sw, sh = obtener_dim_item(t_it, r_it)
+                        es_h = (orientacion == "horizontal") or (orientacion is None and sw > sh * 1.06)
+                        W_PT = (H_CARTA_CM if es_h else W_CARTA_CM) * PT_CM
+                        H_PT = (W_CARTA_CM if es_h else H_CARTA_CM) * PT_CM
+                        pad_n = 0.0 if sin_margenes else (0.55 * PT_CM)
+                        p_out = doc_out.new_page(width=W_PT, height=H_PT)
+                        rot_n = (es_h and sh > sw * 1.06) or (not es_h and sw > sh * 1.06) if orientacion in ("horizontal", "vertical") else False
+                        dibujar_item(p_out, fitz.Rect(pad_n, pad_n, W_PT - pad_n, H_PT - pad_n), t_it, r_it, idx_1b, rotar90=rot_n, recortar_blanco=sin_margenes, llenar_caja=False)
+                else:
+                    wc_it = float(regla["ancho_cm"])
+                    hc_it = float(regla["alto_cm"])
+                    if bool(regla.get("auto_orientar", False)) and abs(wc_it - hc_it) >= 0.3:
+                        try:
+                            sw_a, sh_a = obtener_dim_item(t_it, r_it)
+                            item_vert = (sh_a > sw_a * 1.08)
+                            item_horiz = (sw_a > sh_a * 1.08)
+                            if (item_vert and wc_it > hc_it) or (item_horiz and hc_it > wc_it):
+                                wc_it, hc_it = hc_it, wc_it
+                        except Exception:
+                            pass
+                    cola_cm.append((
+                        idx_1b,
+                        t_it,
+                        r_it,
+                        wc_it,
+                        hc_it,
+                        bool(regla.get("rotar90", False)),
+                        bool(regla.get("llenar", False)),
+                    ))
+            flush_cola_cm(cola_cm)
+        else:
+            k_nup = len(items) if nup == 0 else max(1, nup)
+            if k_nup >= 2:
+                sw0, sh0 = obtener_dim_item(items[0][0], items[0][1])
+                if orientacion == "horizontal":
+                    es_h_sheet = True
+                elif orientacion == "vertical":
+                    es_h_sheet = False
+                elif k_nup == 2:
+                    es_h_sheet = (sh0 >= sw0)
+                else:
+                    es_h_sheet = (sw0 > sh0 * 1.08)
+                W_PT = (H_CARTA_CM if es_h_sheet else W_CARTA_CM) * PT_CM
+                H_PT = (W_CARTA_CM if es_h_sheet else H_CARTA_CM) * PT_CM
+                pad_pt = (0.20 if sin_margenes else 0.65) * PT_CM
+                gap_pt = (0.18 if sin_margenes else 0.42) * PT_CM
+                cols, rows = _calcular_grid_nup_optimo(k_nup, W_PT, H_PT, sw0, sh0, pad_pt, gap_pt)
+                cell_w = (W_PT - 2.0 * pad_pt - gap_pt * (cols - 1)) / float(cols)
+                cell_h = (H_PT - 2.0 * pad_pt - gap_pt * (rows - 1)) / float(rows)
+                for base_i in range(0, len(items), k_nup):
+                    lote = items[base_i:base_i + k_nup]
+                    p_out = doc_out.new_page(width=W_PT, height=H_PT)
+                    for sub_i, (t_it, r_it) in enumerate(lote):
+                        rr = sub_i // cols
+                        cc = sub_i % cols
+                        x0 = pad_pt + cc * (cell_w + gap_pt)
+                        y0 = pad_pt + rr * (cell_h + gap_pt)
+                        r_box = fitz.Rect(x0, y0, x0 + cell_w, y0 + cell_h)
+                        dibujar_item(p_out, r_box, t_it, r_it, base_i + sub_i + 1, rotar90=False, recortar_blanco=sin_margenes, llenar_caja=False)
+                        p_out.draw_rect(r_box, color=(0.82, 0.84, 0.88), width=0.4)
+            else:
+                for idx_0, (t_it, r_it) in enumerate(items):
+                    idx_1b = idx_0 + 1
+                    sw, sh = obtener_dim_item(t_it, r_it)
+                    es_h = (orientacion == "horizontal") or (orientacion is None and sw > sh * 1.06)
+                    W_PT = (H_CARTA_CM if es_h else W_CARTA_CM) * PT_CM
+                    H_PT = (W_CARTA_CM if es_h else H_CARTA_CM) * PT_CM
+                    pad_n = 0.0 if sin_margenes else (0.50 * PT_CM)
+                    p_out = doc_out.new_page(width=W_PT, height=H_PT)
+                    rot_n = ((es_h and sh > sw * 1.06) or (not es_h and sw > sh * 1.06)) if orientacion in ("horizontal", "vertical") else False
+                    dibujar_item(p_out, fitz.Rect(pad_n, pad_n, W_PT - pad_n, H_PT - pad_n), t_it, r_it, idx_1b, rotar90=rot_n, recortar_blanco=sin_margenes, llenar_caja=False)
+
+        if src_doc:
+            src_doc.close()
+        if len(doc_out) == 0:
+            doc_out.close()
+            return False
+        tmp_out = out_pdf + ".mq_tmp.pdf"
+        doc_out.save(tmp_out, garbage=3, deflate=True)
+        doc_out.close()
+        os.replace(tmp_out, out_pdf)
+        return os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100
+    except Exception as exc_mq:
+        sys.stderr.write(f"[maquetar_pdf_cm] ERROR: {exc_mq}\n")
+        return False
+
 def main():
     data = json.loads(sys.stdin.read())
     resample_mode = getattr(Image, "Resampling", Image).LANCZOS
@@ -779,6 +1222,14 @@ def main():
     if data.get("verificar_pdf_password"):
         res_pw = verificar_o_desbloquear_pdf(data["ruta_pdf"], data.get("password"), data.get("out_pdf"))
         print(json.dumps(res_pw))
+        return
+    if data.get("vista_previa_pdf"):
+        ok_vp = generar_vista_previa_pdf_nativa(data["in_pdf"], data["out_jpg"], bool(data.get("gris", False)), int(data.get("max_pags") or 8))
+        print("OK" if ok_vp else "ERR")
+        return
+    if data.get("maquetar_pdf_cm"):
+        ok_mq = maquetar_pdf_medidas_y_nup(data)
+        print("OK" if ok_mq else "ERR")
         return
     if data.get("nup_pdf"):
         files = data.get("files", [])
@@ -836,18 +1287,30 @@ def main():
                 paginas.append(hoja)
         else:
             for im_p in imgs_cargadas:
+                if sin_margenes:
+                    im_p = recortar_margen_blanco_imagen(im_p, max_recorte_pct=0.20)
                 es_h = (orient == "horizontal") or (orient is None and im_p.width > im_p.height * 1.05)
                 W, H = (H_BASE, W_BASE) if es_h else (W_BASE, H_BASE)
                 if (es_h and im_p.height > im_p.width) or (not es_h and im_p.width > im_p.height):
                     if orient in ("horizontal", "vertical"):
                         im_p = im_p.rotate(90, expand=True)
                 hoja = Image.new("RGB", (W, H), (255, 255, 255))
-                pad = 0 if sin_margenes else 40
-                avail_w, avail_h = W - 2 * pad, H - 2 * pad
-                sc = min(avail_w / float(im_p.width), avail_h / float(im_p.height)) * (escala_pct / 100.0)
-                nw, nh = max(1, int(im_p.width * sc)), max(1, int(im_p.height * sc))
-                work = im_p.resize((nw, nh), resample_mode)
-                hoja.paste(work, ((W - nw) // 2, (H - nh) // 2))
+                if sin_margenes and abs(escala_pct - 100.0) < 0.5:
+                    rel_doc = (im_p.width / float(max(1, im_p.height))) / (W / float(H))
+                    if 0.65 <= rel_doc <= 1.50:
+                        nw, nh = W, H
+                    else:
+                        sc = min(W / float(max(1, im_p.width)), H / float(max(1, im_p.height)))
+                        nw, nh = max(1, int(im_p.width * sc)), max(1, int(im_p.height * sc))
+                    work = im_p.resize((nw, nh), resample_mode)
+                    hoja.paste(work, ((W - nw) // 2, (H - nh) // 2))
+                else:
+                    pad = 0 if sin_margenes else 40
+                    avail_w, avail_h = W - 2 * pad, H - 2 * pad
+                    sc = min(avail_w / float(im_p.width), avail_h / float(im_p.height)) * (escala_pct / 100.0)
+                    nw, nh = max(1, int(im_p.width * sc)), max(1, int(im_p.height * sc))
+                    work = im_p.resize((nw, nh), resample_mode)
+                    hoja.paste(work, ((W - nw) // 2, (H - nh) // 2))
                 paginas.append(hoja)
         if paginas:
             paginas[0].save(out_pdf, "PDF", resolution=DPI, quality=97, subsampling=0, save_all=True, append_images=paginas[1:])
@@ -877,14 +1340,16 @@ def main():
     orientacion_forzada = data.get("orientacion")
     tamano_papel = str(data.get("tamano_papel") or "carta").lower()
     separar_hojas = bool(data.get("separar_hojas", False))
+    sin_margenes = bool(data.get("sin_margenes", False))
     escaner = data.get("escaner", False)
     duplex = data.get("duplex", False)
     duplicar_unica = data.get("duplicar_unica", False)
     recortes = data.get("recortes") or {}
+    modo_rapido_lote = len(img_paths) >= 6
     paginas = []
     DPI_SALIDA = 300.0
     W_PORT, H_PORT = (2550, 4050) if tamano_papel == "oficio" else (2550, 3300)
-    margin = 130
+    margin = 0 if sin_margenes else 130
 
     # Mapa de indice 1-based por ruta para aplicar modo Blanco y Negro individual por imagen cuando hay mezcla B/N + Color
     indice_por_ruta = {p: str(idx + 1) for idx, p in enumerate(img_paths)}
@@ -951,6 +1416,7 @@ def main():
 
     def render_completa(p):
         im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+        if sin_margenes: im = recortar_margen_blanco_imagen(im, 0.26)
         if escaner: im = aplicar_filtro_escaner(im)
         im = aplicar_modo_individual_si_corresponde(im, p)
         es_horiz = (orientacion_forzada == "horizontal") or (orientacion_forzada is None and im.width > im.height * 1.08)
@@ -960,51 +1426,74 @@ def main():
         elif orientacion_forzada == "vertical" and im.width > im.height * 1.08:
             im = im.rotate(90, expand=True)
         hoja = Image.new("RGB", (W, H), (255, 255, 255))
-        scale = min(W / float(max(1, im.width)), H / float(max(1, im.height)))
-        nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-        work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False)
-        hoja.paste(work, ((W - nw) // 2, (H - nh) // 2))
+        if sin_margenes:
+            rel = (im.width / float(max(1, im.height))) / (W / float(H))
+            if 0.62 <= rel <= 1.60:
+                nw, nh = W, H
+                work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False, modo_rapido=modo_rapido_lote)
+                hoja.paste(work, (0, 0))
+            else:
+                work = ImageOps.fit(im, (W, H), method=resample_mode)
+                work = mejorar_nitidez_impresion(work, factor_escala=1.05, es_credencial=False)
+                hoja.paste(work, (0, 0))
+        else:
+            avail_w, avail_h = W - 2 * margin, H - 2 * margin
+            scale = min(avail_w / float(max(1, im.width)), avail_h / float(max(1, im.height)))
+            nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+            work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False, modo_rapido=modo_rapido_lote)
+            hoja.paste(work, ((W - nw) // 2, (H - nh) // 2))
         paginas.append(hoja)
 
     def render_lote_media(lista_p):
         W, H = W_PORT, H_PORT
         paso = 1 if (separar_hojas or duplex) else 2
-        y_offsets = [margin + 60, (H // 2) + 40]
-        max_w, max_h = W - 2 * margin, (H // 2) - margin - 60
+        y_offsets = [0, H // 2] if sin_margenes else [margin + 60, (H // 2) + 40]
+        max_w, max_h = (W, H // 2) if sin_margenes else (W - 2 * margin, (H // 2) - margin - 60)
         for i in range(0, len(lista_p), paso):
             grupo = lista_p[i:i+paso]
             hoja = Image.new("RGB", (W, H), (255, 255, 255))
             for idx, p in enumerate(grupo):
                 im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+                if sin_margenes: im = recortar_margen_blanco_imagen(im, 0.22)
                 if escaner: im = aplicar_filtro_escaner(im)
                 im = aplicar_modo_individual_si_corresponde(im, p)
-                scale = min(max_w / float(max(1, im.width)), max_h / float(max(1, im.height)))
-                nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-                work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False)
+                if sin_margenes:
+                    rel = (im.width / float(max(1, im.height))) / (max_w / float(max_h))
+                    if 0.62 <= rel <= 1.60:
+                        nw, nh = max_w, max_h
+                    else:
+                        scale = min(max_w / float(max(1, im.width)), max_h / float(max(1, im.height)))
+                        nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+                else:
+                    scale = min(max_w / float(max(1, im.width)), max_h / float(max(1, im.height)))
+                    nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
+                work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False, modo_rapido=modo_rapido_lote)
                 hoja.paste(work, ((W - nw) // 2, y_offsets[idx] + ((max_h - nh) // 2)))
             paginas.append(hoja)
 
     def render_lote_cuarto(lista_p):
         W, H = W_PORT, H_PORT
         paso = 1 if (separar_hojas or duplex) else 4
+        gap_q = 0 if sin_margenes else 60
         avail_w, avail_h = W - 2 * margin, H - 2 * margin
-        max_w, max_h = (avail_w - 60) // 2, (avail_h - 60) // 2
+        max_w, max_h = (avail_w - gap_q) // 2, (avail_h - gap_q) // 2
         quads = [
             (margin, margin),
-            (margin + max_w + 60, margin),
-            (margin, margin + max_h + 60),
-            (margin + max_w + 60, margin + max_h + 60)
+            (margin + max_w + gap_q, margin),
+            (margin, margin + max_h + gap_q),
+            (margin + max_w + gap_q, margin + max_h + gap_q)
         ]
         for i in range(0, len(lista_p), paso):
             grupo = lista_p[i:i+paso]
             hoja = Image.new("RGB", (W, H), (255, 255, 255))
             for idx, p in enumerate(grupo):
                 im = ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+                if sin_margenes: im = recortar_margen_blanco_imagen(im, 0.22)
                 if escaner: im = aplicar_filtro_escaner(im)
                 im = aplicar_modo_individual_si_corresponde(im, p)
                 scale = min(max_w / float(max(1, im.width)), max_h / float(max(1, im.height)))
                 nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-                work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False)
+                work = redimensionar_con_super_nitidez(im, nw, nh, resample_mode, es_credencial=False, modo_rapido=modo_rapido_lote)
                 qx, qy = quads[idx]
                 hoja.paste(work, (qx + (max_w - nw) // 2, qy + (max_h - nh) // 2))
             paginas.append(hoja)
@@ -1103,5 +1592,898 @@ def main():
         paginas[0].save(out_pdf, "PDF", resolution=DPI_SALIDA, quality=98, subsampling=0, save_all=True, append_images=paginas[1:])
         print("OK")
 
-if __name__ == "__main__":
+
+def main_default():
     main()
+
+
+def modo_preview_mosaic():
+    data = json.loads(sys.stdin.read())
+    files = data["files"]
+    gris = bool(data.get("gris", False))
+    out = data["out"]
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    hojas = []
+    for f in files:
+        with Image.open(f) as raw:
+            im = raw.convert("RGB")
+            if gris:
+                im = ImageOps.grayscale(im).convert("RGB")
+            borde = ImageOps.expand(im, border=3, fill=(185, 185, 185))
+            hojas.append(borde)
+    if not hojas:
+        sys.exit(1)
+    if len(hojas) == 1:
+        canvas = ImageOps.expand(hojas[0], border=18, fill=(238, 240, 243))
+        canvas.save(out, "JPEG", quality=88)
+    else:
+        cols = 2
+        rows = (len(hojas) + 1) // 2
+        tw = max(h.width for h in hojas)
+        th = max(h.height for h in hojas)
+        pad = 22
+        cw = cols * tw + (cols + 1) * pad
+        ch = rows * th + (rows + 1) * pad
+        canvas = Image.new("RGB", (cw, ch), (235, 238, 242))
+        for idx, h in enumerate(hojas):
+            r = idx // cols
+            c = idx % cols
+            x = pad + c * (tw + pad) + (tw - h.width) // 2
+            y = pad + r * (th + pad) + (th - h.height) // 2
+            canvas.paste(h, (x, y))
+        if canvas.width > 1600:
+            sc = 1600.0 / canvas.width
+            canvas = canvas.resize((1600, max(1, int(canvas.height * sc))), resample)
+        canvas.save(out, "JPEG", quality=86)
+    print("OK")
+
+def modo_pdf_p1(pdf_path, out_path):
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        pix = doc[0].get_pixmap(dpi=150)
+        pix.save(out_path)
+        print("OK")
+        return
+    except Exception:
+        pass
+    try:
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(pdf_path)
+        im = doc[0].render(scale=2.0).to_pil()
+        im.save(out_path, "JPEG", quality=88)
+        print("OK")
+        return
+    except Exception:
+        pass
+    try:
+        pref = os.path.join(tempfile.gettempdir(), f"p1_{os.getpid()}")
+        subprocess.run(["pdftoppm", "-jpeg", "-r", "150", "-f", "1", "-l", "1", pdf_path, pref], timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cands = sorted(glob.glob(f"{pref}*.jpg"))
+        if cands:
+            shutil.move(cands[0], out_path)
+            print("OK")
+            return
+    except Exception:
+        pass
+    sys.exit(1)
+
+def _normalizar_pref_escaner(preferido=""):
+    p = (preferido or os.environ.get("BOT_SCANNER_PREF") or "").strip()
+    pl = p.lower()
+    if not p or pl in ("impresora_bn", "default", "onenote", "microsoft print to pdf", "microsoft xps document writer", "fax"):
+        return ""
+    return p
+
+def _tokens_y_marca_preferida(preferido):
+    pl = (preferido or "").lower()
+    marcas = {
+        "samsung": ["samsung", "m407", "m337", "m387", "smfp", "xerox_mfp"],
+        "epson": ["epson", "epkowa", "epson2", "utsushi", "imagescan"],
+        "hp": ["hpaio", "hewlett", "hp ", "hp_", "hp-", "laserjet", "deskjet", "officejet", "smart tank", "envy"],
+        "canon": ["canon", "pixma", "bjnp", "mf"],
+        "brother": ["brother", "brscan", "dcp", "mfc"],
+        "kyocera": ["kyocera", "ecosys", "taskalfa"],
+        "ricoh": ["ricoh"],
+        "lexmark": ["lexmark"],
+        "xerox": ["xerox"],
+    }
+    marca_obj = ""
+    tokens = []
+    for m, keys in marcas.items():
+        if any(k.strip() in pl for k in keys) or re.search(r"(?:^|[^a-z0-9])" + re.escape(m) + r"(?:$|[^a-z0-9])", pl):
+            marca_obj = m
+            tokens.extend([k.strip() for k in keys])
+            break
+    for tok in re.findall(r"[a-z0-9]{3,}", pl):
+        if tok not in ("series", "printer", "impresora", "scanner", "escaner", "usb", "network", "local", "bn"):
+            if tok not in tokens:
+                tokens.append(tok)
+    return marca_obj, tokens
+
+def _elegir_candidato_sane(txt_l, preferido=""):
+    """Selecciona el mejor dispositivo SANE respetando marca/equipo preferido y priorizando USB nativo sobre airscan."""
+    pares = re.findall(r"device [`']([^`']+)[`']([^\r\n]*)", txt_l or "")
+    if not pares:
+        pares = [(c, "") for c in re.findall(r"device [`']([^`']+)[`']", txt_l or "")]
+    candidatos = []
+    for dev_uri, resto in pares:
+        desc = f"{dev_uri} {resto}".lower()
+        if any(x in desc for x in ("v4l", "camera", "webcam", "integrated")):
+            continue
+        candidatos.append((dev_uri.strip(), desc, resto.strip()))
+    if not candidatos:
+        return "", ""
+
+    pref_clean = _normalizar_pref_escaner(preferido)
+    marca_obj, tokens = _tokens_y_marca_preferida(pref_clean)
+
+    def _puntaje_driver(dev_uri_l, desc_l):
+        # Priorizar USB/nativos frente a airscan/escl para evitar capturar en impresora de red por accidente
+        base = 0
+        if "airscan" in dev_uri_l or dev_uri_l.startswith("escl:"):
+            base -= 20
+        elif "usb" in desc_l or dev_uri_l.startswith(("smfp:", "xerox_mfp:", "epkowa:", "epson2:", "hpaio:", "pixma:", "brother")):
+            base += 30
+        if any(k in desc_l for k in ("samsung", "m407", "m337", "m387", "smfp", "xerox_mfp")):
+            base += 15
+        elif any(k in desc_l for k in ("epson", "canon", "brother", "hpaio", "hp ", "kyocera", "ricoh", "lexmark")):
+            base += 8
+        return base
+
+    if pref_clean and (tokens or marca_obj):
+        coincidentes = []
+        for idx, (dev_uri, desc_l, resto) in enumerate(candidatos):
+            dl = dev_uri.lower()
+            hits = sum(1 for t in tokens if t in desc_l)
+            if hits > 0:
+                score = hits * 100 + _puntaje_driver(dl, desc_l) - idx
+                coincidentes.append((score, dev_uri, resto))
+        if coincidentes:
+            coincidentes.sort(key=lambda x: x[0], reverse=True)
+            _, dev_win, resto_win = coincidentes[0]
+            return dev_win, resto_win
+        if marca_obj:
+            return "", ""
+
+    ordenados = []
+    for idx, (dev_uri, desc_l, resto) in enumerate(candidatos):
+        ordenados.append((_puntaje_driver(dev_uri.lower(), desc_l) - idx, dev_uri, resto))
+    ordenados.sort(key=lambda x: x[0], reverse=True)
+    _, dev_win, resto_win = ordenados[0]
+    return dev_win, resto_win
+
+def _detectar_escaner_sane(preferido=""):
+    try:
+        r = subprocess.run(["scanimage", "-L"], timeout=15, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        txt_l = ((r.stdout or b"") + b"\n" + (r.stderr or b"")).decode("utf-8", errors="ignore")
+        dev, desc = _elegir_candidato_sane(txt_l, preferido)
+        return dev, desc, txt_l
+    except Exception:
+        return "", "", ""
+
+def modo_scan_warm(cache_path=None, preferido=""):
+    ruta = cache_path or os.path.join(tempfile.gettempdir(), "bot_sane_fastcache.json")
+    pref_clean = _normalizar_pref_escaner(preferido)
+    marca_obj, _ = _tokens_y_marca_preferida(pref_clean)
+    prev = {}
+    if os.path.exists(ruta):
+        try:
+            with open(ruta, "r") as f:
+                prev = json.load(f)
+        except Exception:
+            prev = {}
+    dev = ""
+    if prev.get("v") == 2 and (prev.get("pref") or "") == pref_clean:
+        prev_dev = (prev.get("device") or "").strip()
+        if prev_dev and not any(x in prev_dev.lower() for x in ("v4l", "camera")):
+            if not marca_obj or marca_obj in prev_dev.lower() or any(t in prev_dev.lower() for t in _tokens_y_marca_preferida(pref_clean)[1]):
+                dev = prev_dev
+    elegido, desc_elegida, _ = _detectar_escaner_sane(pref_clean)
+    if elegido:
+        dev = elegido
+    elif marca_obj:
+        dev = ""
+    opt_name = prev.get("opt_name") or "--source"
+    adf_src = prev.get("adf_src") or "ADF"
+    if dev:
+        try:
+            r2 = subprocess.run(["scanimage", "-d", dev, "--help"], timeout=8, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            txt_h = ((r2.stdout or b"") + b"\n" + (r2.stderr or b"")).decode("utf-8", errors="ignore")
+            if "--doc-source" in txt_h: opt_name = "--doc-source"
+            elif "--source" in txt_h: opt_name = "--source"
+            if "ADF" in txt_h: adf_src = "ADF"
+            elif "Automatic Document Feeder" in txt_h: adf_src = "Automatic Document Feeder"
+            elif "ADF Front" in txt_h: adf_src = "ADF Front"
+        except Exception:
+            pass
+    datos = {"v": 2, "pref": pref_clean, "device": dev, "desc": desc_elegida, "opt_name": opt_name, "adf_src": adf_src, "ts": int(time.time() * 1000)}
+    try:
+        with open(ruta + ".tmp", "w") as f:
+            json.dump(datos, f)
+        os.replace(ruta + ".tmp", ruta)
+    except Exception:
+        pass
+    if dev:
+        print("OK|" + dev)
+    else:
+        print("ERR|No se encontro el escaner" + (f" ({marca_obj})" if marca_obj else ""))
+
+def modo_scan_capture(id_lote, forzar_cristal_flag, dpi_arg="300", preferido=""):
+    from PIL import ImageChops
+    forzar_cristal = (str(forzar_cristal_flag) == "1")
+    dpi_req = "600" if str(dpi_arg) == "600" else "300"
+    pref_clean = _normalizar_pref_escaner(preferido)
+    marca_obj, tokens_pref = _tokens_y_marca_preferida(pref_clean)
+    tmp_dir = tempfile.gettempdir()
+    ruta_unica = os.path.join(tmp_dir, f"scan_{id_lote}_0001.tiff")
+    ruta_cache = os.path.join(tmp_dir, "bot_sane_fastcache.json")
+    cache = {}
+    if os.path.exists(ruta_cache):
+        try:
+            with open(ruta_cache, "r") as fc:
+                cache = json.load(fc)
+        except Exception:
+            cache = {}
+
+    def _dev_es_compatible(dev_u):
+        if not dev_u:
+            return False
+        dl = dev_u.lower()
+        if any(x in dl for x in ("v4l", "camera", "webcam")):
+            return False
+        if marca_obj:
+            return any(t in dl for t in tokens_pref)
+        return True
+
+    def guardar_cache(dev_val, opt_val, adf_val, desc_val=""):
+        try:
+            datos = {"v": 2, "pref": pref_clean, "device": dev_val or "", "desc": desc_val or "", "opt_name": opt_val or "--source", "adf_src": adf_val or "ADF", "ts": int(time.time() * 1000)}
+            with open(ruta_cache + ".tmp", "w") as fc:
+                json.dump(datos, fc)
+            os.replace(ruta_cache + ".tmp", ruta_cache)
+        except Exception:
+            pass
+
+    def obtener_tiffs_prefijo(pref):
+        archivos = sorted(glob.glob(f"{pref}*.tiff"))
+        validos = []
+        for f in archivos:
+            try:
+                if os.path.getsize(f) > 1000:
+                    validos.append(f)
+            except Exception:
+                pass
+        return validos
+
+    def obtener_tiffs():
+        return obtener_tiffs_prefijo(os.path.join(tmp_dir, f"scan_{id_lote}_"))
+
+    def son_casi_identicas_cama_plana(f1, f2):
+        try:
+            im1 = Image.open(f1).convert("L").resize((96, 96))
+            im2 = Image.open(f2).convert("L").resize((96, 96))
+            diff = ImageChops.difference(im1, im2)
+            pxs = list(diff.getdata())
+            prom = sum(pxs) / float(len(pxs) or 1)
+            return prom < 1.35
+        except Exception:
+            return False
+
+    cache_valido = (cache.get("v") == 2 and (cache.get("pref") or "") == pref_clean)
+    dev_cached = (cache.get("device") or "").strip() if cache_valido else ""
+    desc_cached = (cache.get("desc") or "").strip() if cache_valido else ""
+    opt_cached = (cache.get("opt_name") or "").strip() if cache_valido else ""
+    adf_cached = (cache.get("adf_src") or "").strip() if cache_valido else ""
+
+    if dev_cached and not _dev_es_compatible(dev_cached + " " + desc_cached):
+        dev_cached = ""
+        desc_cached = ""
+
+    if not dev_cached:
+        dev_cached, desc_cached, _ = _detectar_escaner_sane(pref_clean)
+        if dev_cached:
+            guardar_cache(dev_cached, opt_cached, adf_cached, desc_cached)
+
+    if not dev_cached:
+        if marca_obj:
+            print(f"ERR|No se encontro el escaner configurado ({marca_obj.upper()}). Verifica que este encendido y conectado por USB; por seguridad no se uso otro escaner.")
+        else:
+            print("ERR|No se detecto ningun escaner SANE/USB conectado. Verifica que este encendido.")
+        return
+
+    def armar_base_scanimage(usar_dev=True):
+        return ["scanimage", "-d", dev_cached]
+
+    usar_dev_actual = True
+    if not forzar_cristal:
+        if opt_cached and adf_cached:
+            intentos_adf = [(opt_cached, adf_cached)]
+        else:
+            intentos_adf = [("--source", "ADF"), ("--doc-source", "ADF"), ("--source", "Automatic Document Feeder"), ("--doc-source", "ADF Front")]
+
+        idx_int = 0
+        ya_reintento_usb_adf = False
+        while idx_int < len(intentos_adf):
+            opt_name, adf_src = intentos_adf[idx_int]
+            reintentar_con_dev_nuevo = False
+            reintentos_vacio = 0
+            err_str = ""
+            ruta_err = os.path.join(tmp_dir, f"scan_{id_lote}_err.log")
+
+            for ronda in range(1, 50):
+                pref_ronda = os.path.join(tmp_dir, f"scan_{id_lote}_r{ronda:02d}_")
+                patron_ronda = f"{pref_ronda}%04d.tiff"
+                cmd_adf = armar_base_scanimage(usar_dev_actual) + [opt_name, adf_src, "--resolution", "300", "--mode", "Color", "--format=tiff", f"--batch={patron_ronda}", "--batch-count=200"]
+                abortado_por_bucle_cristal = False
+                ya_verifico_cristal = False
+                err_str = ""
+                try:
+                    with open(ruta_err, "wb") as f_err:
+                        proc = subprocess.Popen(cmd_adf, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=f_err)
+                        t0 = time.time()
+                        while proc.poll() is None:
+                            time.sleep(0.35)
+                            if time.time() - t0 > 300:
+                                proc.kill()
+                                break
+                            if ronda == 1 and not ya_verifico_cristal:
+                                actuales_ronda = obtener_tiffs_prefijo(pref_ronda)
+                                if len(actuales_ronda) >= 2:
+                                    try:
+                                        sz1 = os.path.getsize(actuales_ronda[0])
+                                        sz2 = os.path.getsize(actuales_ronda[1])
+                                    except Exception:
+                                        sz1, sz2 = 0, 0
+                                    if sz1 > 1000 and sz2 >= sz1 * 0.92:
+                                        ya_verifico_cristal = True
+                                        if son_casi_identicas_cama_plana(actuales_ronda[0], actuales_ronda[1]):
+                                            abortado_por_bucle_cristal = True
+                                            try: proc.terminate()
+                                            except Exception: pass
+                                            time.sleep(0.15)
+                                            try: proc.kill()
+                                            except Exception: pass
+                                            for extra_f in actuales_ronda[1:]:
+                                                try: os.remove(extra_f)
+                                                except Exception: pass
+                                            break
+                        try: proc.wait(timeout=5)
+                        except Exception:
+                            try: proc.kill()
+                            except Exception: pass
+                    if os.path.exists(ruta_err):
+                        with open(ruta_err, "rb") as fr:
+                            err_str = fr.read().decode("utf-8", errors="ignore").lower()
+                except Exception as e:
+                    err_str = str(e).lower()
+                    abortado_por_bucle_cristal = False
+                finally:
+                    try:
+                        if os.path.exists(ruta_err): os.remove(ruta_err)
+                    except Exception:
+                        pass
+
+                if ronda == 1 and not ya_reintento_usb_adf and ("open of device" in err_str or "no sane devices" in err_str or ("invalid argument" in err_str and dev_cached.lower() in err_str)):
+                    ya_reintento_usb_adf = True
+                    nuevo_dev, nuevo_desc, _ = _detectar_escaner_sane(pref_clean)
+                    if nuevo_dev and nuevo_dev != dev_cached:
+                        dev_cached = nuevo_dev
+                        desc_cached = nuevo_desc
+                        guardar_cache(dev_cached, opt_name, adf_src, desc_cached)
+                        reintentar_con_dev_nuevo = True
+                    break
+
+                if abortado_por_bucle_cristal and ronda == 1:
+                    tiffs_cristal = obtener_tiffs_prefijo(pref_ronda)
+                    if len(tiffs_cristal) >= 1:
+                        sys.stderr.write("DEV|" + dev_cached + "\n")
+                        print("OK|Cristal (Cama plana)|" + "|".join(tiffs_cristal[:1]))
+                        return
+
+                tiffs_ronda = obtener_tiffs_prefijo(pref_ronda)
+                if len(tiffs_ronda) > 0:
+                    reintentos_vacio = 0
+                    guardar_cache(dev_cached, opt_name, adf_src, desc_cached)
+                    time.sleep(0.55)
+                    continue
+
+                if ronda > 1:
+                    if ("out of documents" in err_str or "no document" in err_str or "empty" in err_str or "no paper" in err_str) or reintentos_vacio >= 1:
+                        break
+                    reintentos_vacio += 1
+                    time.sleep(0.7)
+                    continue
+                else:
+                    break
+
+            if reintentar_con_dev_nuevo:
+                continue
+
+            tiffs_adf = obtener_tiffs()
+            if len(tiffs_adf) > 0:
+                sys.stderr.write("DEV|" + dev_cached + "\n")
+                print("OK|Bandeja superior (ADF)|" + "|".join(tiffs_adf))
+                return
+            if "out of documents" in err_str or "no document" in err_str or "empty" in err_str or "no paper" in err_str:
+                guardar_cache(dev_cached, opt_name, adf_src, desc_cached)
+                break
+            idx_int += 1
+
+    err_flat = ""
+    ya_reintento_usb_flat = False
+    for intento_flat in range(3):
+        cmd_flat = armar_base_scanimage(usar_dev_actual) + ["--resolution", dpi_req, "--mode", "Color", "--format=tiff"]
+        try:
+            with open(ruta_unica, "wb") as f_out:
+                r_flat = subprocess.run(cmd_flat, stdout=f_out, stderr=subprocess.PIPE, timeout=90)
+            err_flat = (r_flat.stderr or b"").decode("utf-8", errors="ignore").strip()
+        except Exception as e:
+            err_flat = str(e)
+        tiffs_single = obtener_tiffs()
+        if len(tiffs_single) > 0:
+            sys.stderr.write("DEV|" + dev_cached + "\n")
+            print("OK|Cristal (Cama plana)|" + "|".join(tiffs_single[:1]))
+            return
+        ef_low = err_flat.lower()
+        if not ya_reintento_usb_flat and ("open of device" in ef_low or "no sane devices" in ef_low or ("invalid argument" in ef_low and dev_cached.lower() in ef_low)):
+            ya_reintento_usb_flat = True
+            nuevo_dev, nuevo_desc, _ = _detectar_escaner_sane(pref_clean)
+            if nuevo_dev:
+                dev_cached = nuevo_dev
+                desc_cached = nuevo_desc
+                guardar_cache(dev_cached, opt_cached, adf_cached, desc_cached)
+                continue
+        if dpi_req == "600":
+            dpi_req = "300"
+            continue
+        break
+
+    try:
+        if os.path.exists(ruta_unica): os.remove(ruta_unica)
+    except Exception:
+        pass
+    print("ERR|" + (err_flat or "Escaner no detectado o ocupado"))
+
+def limpiar_raya_vertical_adf(im):
+    try:
+        W, H = im.size
+        if W < 200 or H < 200:
+            return im
+        gray = im.convert("L")
+        gpx = gray.load()
+        ys = [int(H * (i / 60.0)) for i in range(1, 60)]
+        cols_raya = set()
+        for x in range(18, W - 18):
+            hits = 0
+            for y in ys:
+                c = gpx[x, y]
+                ref = (gpx[x - 16, y] + gpx[x + 16, y]) * 0.5
+                if ref - c > 14:
+                    hits += 1
+            if hits >= int(len(ys) * 0.68):
+                cols_raya.add(x)
+        if not cols_raya:
+            return im
+        px = im.load()
+        ordenadas = sorted(cols_raya)
+        grupos = []
+        for x in ordenadas:
+            if not grupos or x > grupos[-1][1] + 4:
+                grupos.append([x, x])
+            else:
+                grupos[-1][1] = x
+        for x1, x2 in grupos:
+            if (x2 - x1 + 1) <= 26:
+                xl = max(0, x1 - 6)
+                xr = min(W - 1, x2 + 6)
+                span = float(max(1, xr - xl))
+                for y in range(H):
+                    pl = px[xl, y]
+                    pr = px[xr, y]
+                    for x in range(x1 - 4, x2 + 5):
+                        if 0 <= x < W:
+                            t = (x - xl) / span
+                            px[x, y] = (
+                                int(pl[0] * (1.0 - t) + pr[0] * t),
+                                int(pl[1] * (1.0 - t) + pr[1] * t),
+                                int(pl[2] * (1.0 - t) + pr[2] * t)
+                            )
+        return im
+    except Exception:
+        return im
+
+def realzar_escaneo_hd(im):
+    im = im.convert("RGB")
+    im = limpiar_raya_vertical_adf(im)
+    lut = []
+    for i in range(256):
+        if i >= 245:
+            lut.append(255)
+        else:
+            norm = i / 245.0
+            val = int(((norm ** 1.08) * 255.0) + 0.5)
+            lut.append(max(0, min(255, val)))
+    im = im.point(lut * 3)
+    im = ImageEnhance.Color(im).enhance(1.06)
+    im = im.filter(ImageFilter.UnsharpMask(radius=1.0, percent=115, threshold=3))
+    return im
+
+def modo_scan_pdf(out_pdf):
+    import gc, io
+    files = json.loads(sys.stdin.read())
+    total_pags = len(files)
+    if total_pags == 0:
+        sys.exit(1)
+
+    if total_pags <= 25:
+        calidad_jpg, subsampling_val, max_w_cap = 85, 0, 0
+    elif total_pags <= 60:
+        calidad_jpg, subsampling_val, max_w_cap = 74, 1, 3200
+    else:
+        calidad_jpg, subsampling_val, max_w_cap = 62, 2, 2600
+
+    # Ruta rapida y de minima RAM: PyMuPDF streaming pagina por pagina sin mantener imagenes abiertas
+    try:
+        import fitz
+        doc_out = fitz.open()
+        pags_ok = 0
+        for idx, f in enumerate(files):
+            try:
+                with Image.open(f) as raw_im:
+                    dpi_meta = raw_im.info.get("dpi")
+                    dpi_val = 600.0 if ((isinstance(dpi_meta, tuple) and dpi_meta[0] >= 550) or raw_im.width >= 4200) else 300.0
+                    im = realzar_escaneo_hd(raw_im)
+                    if max_w_cap > 0 and im.width > max_w_cap:
+                        ratio_cap = max_w_cap / float(im.width)
+                        nh_cap = max(1, int(im.height * ratio_cap))
+                        im = im.resize((max_w_cap, nh_cap), Image.Resampling.LANCZOS)
+                        dpi_val = 300.0
+                    w_pt = max(72.0, im.width * 72.0 / dpi_val)
+                    h_pt = max(72.0, im.height * 72.0 / dpi_val)
+                    buf = io.BytesIO()
+                    im.save(buf, "JPEG", quality=calidad_jpg, subsampling=subsampling_val, optimize=True)
+                    img_bytes = buf.getvalue()
+                    buf.close()
+                    im.close()
+                    del im, buf
+                    page = doc_out.new_page(width=w_pt, height=h_pt)
+                    page.insert_image(page.rect, stream=img_bytes)
+                    del img_bytes
+                    pags_ok += 1
+                    if (idx + 1) % 15 == 0:
+                        gc.collect()
+            except Exception:
+                pass
+        if pags_ok > 0:
+            try:
+                doc_out.save(out_pdf, garbage=4, deflate=True)
+            except Exception:
+                doc_out.save(out_pdf, deflate=True)
+            doc_out.close()
+            if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+                print("OK|" + str(pags_ok))
+                return
+        else:
+            doc_out.close()
+    except Exception:
+        pass
+
+    # Respaldo sin PyMuPDF: PDFs individuales + pdfunite/qpdf (sin guardar todas las imagenes en RAM)
+    pdfs_individuales = []
+    for idx, f in enumerate(files):
+        try:
+            with Image.open(f) as raw_im:
+                dpi_meta = raw_im.info.get("dpi")
+                dpi_val = 600.0 if ((isinstance(dpi_meta, tuple) and dpi_meta[0] >= 550) or raw_im.width >= 4200) else 300.0
+                im = realzar_escaneo_hd(raw_im)
+                p_tmp = f"{out_pdf}_p{idx:04d}.pdf"
+                im.save(p_tmp, "PDF", resolution=dpi_val, quality=calidad_jpg, subsampling=subsampling_val)
+                im.close()
+                pdfs_individuales.append(p_tmp)
+                if (idx + 1) % 15 == 0:
+                    gc.collect()
+        except Exception:
+            pass
+
+    if not pdfs_individuales:
+        sys.exit(1)
+
+    if len(pdfs_individuales) == 1:
+        shutil.move(pdfs_individuales[0], out_pdf)
+    else:
+        unir_lista_pdfs_nativo(pdfs_individuales, out_pdf)
+        for p_tmp in pdfs_individuales:
+            try:
+                if os.path.exists(p_tmp): os.remove(p_tmp)
+            except Exception:
+                pass
+    if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+        print("OK|" + str(len(pdfs_individuales)))
+
+def unir_lista_pdfs_nativo(lista_pdfs, out_pdf):
+    # 1. PyMuPDF (fitz) con limpieza y deduplicacion profunda (garbage=4, clean=True) para evitar PDFs corruptos al unir varios archivos
+    try:
+        import fitz
+        doc_out = fitz.open()
+        for p in lista_pdfs:
+            with fitz.open(p) as d:
+                doc_out.insert_pdf(d)
+        try:
+            doc_out.save(out_pdf, garbage=4, deflate=True, clean=True)
+        except Exception:
+            doc_out.save(out_pdf, garbage=3, deflate=True)
+        doc_out.close()
+        if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+            return True
+    except Exception:
+        pass
+    # 2. pypdf / PyPDF2 si esta instalado
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            merger = mod.PdfMerger() if hasattr(mod, "PdfMerger") else mod.PdfFileMerger()
+            for p in lista_pdfs:
+                merger.append(p)
+            merger.write(out_pdf)
+            merger.close()
+            if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+                return True
+        except Exception:
+            pass
+    # 3. pdfunite / qpdf (Linux o Windows con poppler)
+    for cmd in (["pdfunite"] + lista_pdfs + [out_pdf], ["qpdf", "--empty", "--pages"] + lista_pdfs + ["--", out_pdf]):
+        try:
+            r = subprocess.run(cmd, timeout=45, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0 and os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+                return True
+        except Exception:
+            pass
+    # 4. pypdfium2 + Pillow fallback universal en Windows
+    try:
+        import pypdfium2 as pdfium
+        paginas_pil = []
+        for p in lista_pdfs:
+            doc = pdfium.PdfDocument(p)
+            for page in doc:
+                paginas_pil.append(page.render(scale=300.0/72.0).to_pil().convert("RGB"))
+        if paginas_pil:
+            paginas_pil[0].save(out_pdf, "PDF", resolution=300.0, quality=95, subsampling=0, save_all=True, append_images=paginas_pil[1:])
+            if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+                return True
+    except Exception:
+        pass
+    return False
+
+def modo_merge_pdfs(out_pdf):
+    lista = json.loads(sys.stdin.read())
+    if unir_lista_pdfs_nativo(lista, out_pdf):
+        print("OK")
+    else:
+        sys.exit(1)
+
+def modo_pdf_text(pdf_path):
+    # Extraer texto del PDF en Windows/Linux sin requerir pdftotext
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        txt = "\n".join(page.get_text("text") for page in doc)
+        print(txt)
+        return
+    except Exception:
+        pass
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(pdf_path) if hasattr(mod, "PdfReader") else mod.PdfFileReader(pdf_path)
+            pages = reader.pages if hasattr(reader, "pages") else [reader.getPage(i) for i in range(reader.getNumPages())]
+            txt = "\n".join((p.extract_text() or "") for p in pages)
+            print(txt)
+            return
+        except Exception:
+            pass
+    try:
+        with open(pdf_path, "rb") as f:
+            raw = f.read().decode("latin-1", errors="ignore")
+        print(raw)
+    except Exception:
+        pass
+
+def modo_pdf_ink(pdf_path):
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        detalles = []
+        for page in doc:
+            pix = page.get_pixmap(dpi=45, alpha=False)
+            w, h = pix.width, pix.height
+            samples = pix.samples
+            total_px = max(1, w * h)
+            color_vivo = 0.0
+            tinta_real = 0.0
+            for idx in range(0, len(samples) - 2, 3):
+                r = samples[idx]
+                g = samples[idx + 1]
+                b = samples[idx + 2]
+                if r > 240 and g > 240 and b > 240:
+                    continue
+                diff = max(r, g, b) - min(r, g, b)
+                if diff > 15:
+                    color_vivo += 1.0
+                    tinta_real += 1.0
+                else:
+                    brillo = (r + g + b) / 3.0
+                    if brillo <= 205:
+                        tinta_real += 1.0
+                    else:
+                        tinta_real += (242.0 - brillo) / 37.0
+            pct_vivo = min(100.0, (color_vivo / total_px) * 100.0)
+            pct_real = min(100.0, (tinta_real / total_px) * 100.0)
+            detalles.append({
+                "pctColor": round(pct_real, 1),
+                "pctColorVivo": round(pct_vivo, 1)
+            })
+        doc.close()
+        print(json.dumps({"ok": True, "paginas": detalles}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(1)
+
+def modo_pdf_extract(pdf_in, pdf_out):
+    try:
+        import fitz
+        pages_1based = json.loads(sys.stdin.read())
+        doc_in = fitz.open(pdf_in)
+        doc_out = fitz.open()
+        total = len(doc_in)
+        for p in pages_1based:
+            idx = int(p) - 1
+            if 0 <= idx < total:
+                doc_out.insert_pdf(doc_in, from_page=idx, to_page=idx)
+        if len(doc_out) > 0:
+            doc_out.save(pdf_out)
+            doc_out.close()
+            doc_in.close()
+            print("OK")
+        else:
+            doc_out.close()
+            doc_in.close()
+            sys.exit(1)
+    except Exception as e:
+        print("ERR|" + str(e), file=sys.stderr)
+        sys.exit(1)
+
+def modo_pdf_to_pngs(pdf_in, out_dir, prefix, dpi_str="150", max_pages_str="0", gris_str="0"):
+    try:
+        import fitz
+        dpi = max(45, min(600, int(dpi_str or "150")))
+        max_pages = max(0, int(max_pages_str or "0"))
+        usar_gris = str(gris_str or "0").strip() in ("1", "true", "gray", "gris")
+        os.makedirs(out_dir, exist_ok=True)
+        doc = fitz.open(pdf_in)
+        limite = len(doc) if max_pages <= 0 else min(len(doc), max_pages)
+        # Optimización inteligente USB para documentos grandes: 220 DPI en escala de grises mantiene texto láser nítido y acelera 4x el spooler USB
+        if limite >= 6 and dpi > 220 and usar_gris:
+            dpi = 220
+        elif limite >= 12 and dpi > 240:
+            dpi = 240
+        cs = fitz.csGRAY if usar_gris else fitz.csRGB
+        files = []
+        for i in range(limite):
+            pix = doc[i].get_pixmap(dpi=dpi, colorspace=cs, alpha=False)
+            out_p = os.path.join(out_dir, f"{prefix}_{i+1:04d}.png")
+            pix.save(out_p)
+            files.append(out_p)
+        doc.close()
+        print(json.dumps({"ok": True, "files": files, "total": len(files)}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(1)
+
+def modo_pdf_count(pdf_in):
+    try:
+        import fitz
+        doc = fitz.open(pdf_in)
+        cnt = len(doc)
+        doc.close()
+        print("OK|" + str(cnt))
+    except Exception:
+        sys.exit(1)
+
+def modo_pdf_split(pdf_in, out_dir, prefix):
+    try:
+        import fitz
+        os.makedirs(out_dir, exist_ok=True)
+        doc = fitz.open(pdf_in)
+        files = []
+        for idx in range(len(doc)):
+            d1 = fitz.open()
+            d1.insert_pdf(doc, from_page=idx, to_page=idx)
+            out_p = os.path.join(out_dir, f"{prefix}_{idx+1}.pdf")
+            d1.save(out_p)
+            d1.close()
+            files.append(out_p)
+        doc.close()
+        print(json.dumps({"ok": True, "files": files}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(1)
+
+def modo_compress_pdf(in_pdf, out_pdf, target_mb_str="13.5"):
+    import gc, io
+    try:
+        import fitz
+        target_bytes = int(float(target_mb_str) * 1024 * 1024)
+        for dpi_try, q_try in ((165, 64), (135, 52), (110, 44)):
+            doc_in = fitz.open(in_pdf)
+            doc_out = fitz.open()
+            for idx, page in enumerate(doc_in):
+                pix = page.get_pixmap(dpi=dpi_try, alpha=False)
+                im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=q_try, subsampling=1, optimize=True)
+                img_bytes = buf.getvalue()
+                buf.close()
+                im.close()
+                p_out = doc_out.new_page(width=page.rect.width, height=page.rect.height)
+                p_out.insert_image(p_out.rect, stream=img_bytes)
+                del pix, im, buf, img_bytes
+                if (idx + 1) % 15 == 0:
+                    gc.collect()
+            doc_in.close()
+            doc_out.save(out_pdf, garbage=4, deflate=True)
+            doc_out.close()
+            if os.path.exists(out_pdf) and os.path.getsize(out_pdf) <= target_bytes:
+                break
+        if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 100:
+            print("OK")
+            return
+    except Exception:
+        pass
+    sys.exit(1)
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--modo":
+        modo = sys.argv[2]
+        if modo == "preview-mosaic":
+            modo_preview_mosaic()
+        elif modo == "pdf-p1" and len(sys.argv) >= 5:
+            modo_pdf_p1(sys.argv[3], sys.argv[4])
+        elif modo == "scan-warm":
+            modo_scan_warm(sys.argv[3] if len(sys.argv) >= 4 else None, sys.argv[4] if len(sys.argv) >= 5 else "")
+        elif modo == "scan-capture" and len(sys.argv) >= 5:
+            modo_scan_capture(
+                sys.argv[3],
+                sys.argv[4],
+                sys.argv[5] if len(sys.argv) >= 6 else "300",
+                sys.argv[6] if len(sys.argv) >= 7 else ""
+            )
+        elif modo == "scan-pdf" and len(sys.argv) >= 4:
+            modo_scan_pdf(sys.argv[3])
+        elif modo == "compress-pdf" and len(sys.argv) >= 5:
+            modo_compress_pdf(sys.argv[3], sys.argv[4], sys.argv[5] if len(sys.argv) >= 6 else "13.5")
+        elif modo == "merge-pdfs" and len(sys.argv) >= 4:
+            modo_merge_pdfs(sys.argv[3])
+        elif modo == "pdf-text" and len(sys.argv) >= 4:
+            modo_pdf_text(sys.argv[3])
+        elif modo == "pdf-ink" and len(sys.argv) >= 4:
+            modo_pdf_ink(sys.argv[3])
+        elif modo == "pdf-extract" and len(sys.argv) >= 5:
+            modo_pdf_extract(sys.argv[3], sys.argv[4])
+        elif modo == "pdf-to-pngs" and len(sys.argv) >= 6:
+            modo_pdf_to_pngs(
+                sys.argv[3],
+                sys.argv[4],
+                sys.argv[5],
+                sys.argv[6] if len(sys.argv) >= 7 else "150",
+                sys.argv[7] if len(sys.argv) >= 8 else "0",
+                sys.argv[8] if len(sys.argv) >= 9 else "0"
+            )
+        elif modo == "pdf-count" and len(sys.argv) >= 4:
+            modo_pdf_count(sys.argv[3])
+        elif modo == "pdf-split" and len(sys.argv) >= 6:
+            modo_pdf_split(sys.argv[3], sys.argv[4], sys.argv[5])
+        else:
+            sys.exit(1)
+    else:
+        main_default()
