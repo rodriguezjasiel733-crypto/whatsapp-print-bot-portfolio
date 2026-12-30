@@ -1,0 +1,37 @@
+name: Portfolio Checks
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Python syntax (pipeline)
+        run: python -m py_compile pipeline/img_to_pdf.py
+
+      - name: Check legacy JS syntax
+        run: node --check legacy-prototypes/bot.js
+
+      - name: Basic secret leak scan
+        run: |
+          if grep -rnE "AIzaSy[A-Za-z0-9_-]{12,}|AQ\.[A-Za-z0-9_-]{12,}|tskey-(auth|api|key)-[A-Za-z0-9_-]{10,}|BEGIN [A-Z ]*PRIVATE KEY" . --exclude-dir=.git --exclude-dir=.github; then
+            echo "Potential secret detected!"
+            exit 1
+          fi
+          echo "No secrets detected."
