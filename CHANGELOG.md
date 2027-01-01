@@ -2,6 +2,10 @@
 
 Todos los hitos relevantes de la evolución del bot de impresiones.
 
+## [v3.0.3] - 2026-12-31
+### Changed
+- Eliminación de esperas artificiales forzadas en mensajes de texto y envío de respuestas (conservando micro-agrupación asíncrona de `80 ms` para ráfagas de texto + imagen) y garantía estricta de `thinkingLevel: 'medium'` como piso mínimo en todos los modelos (`high` en pedidos complejos, nunca `low`).
+
 ## [v3.0.2] - 2026-12-31
 ### Added
 - `ADR 006`: arquitectura de primer contacto híbrido de baja latencia (`~600 ms` + `0 ms` local en FAQs simples / `Flash` rápido en preguntas abiertas + protección anti-doble-saludo).
