@@ -1,4 +1,4 @@
-# Bot de Impresiones y Papelería Digital (`v0.1` → `v3.0`)
+# Bot de Impresiones y Papelería Digital (`v0.1` → `v3.0.2`)
 
 ![CI](https://github.com/rodriguezjasiel733-crypto/whatsapp-print-bot-portfolio/actions/workflows/ci.yml/badge.svg)
 ![Node.js](https://img.shields.io/badge/Node.js-22-339933?logo=nodedotjs&logoColor=white)
@@ -79,6 +79,8 @@ Este repositorio público documenta **la evolución real del proyecto**, desde e
 | `v1.0.0` | Dic 10, 2026 | Pipeline Python | Separación de procesamiento binario PDF / HSV a Python 3.12 |
 | `v2.0.0` | Dic 26, 2026 | Arquitectura v3 | Documentación en 5 capas, 5 diagramas técnicos y ADRs |
 | `v3.0.0` | Dic 30, 2026 | Portafolio y CI | GitHub Actions, política de seguridad y documentación completa |
+| `v3.0.1` | Dic 30, 2026 | Blindaje CWE-862 | Autorización estricta self-chat en comandos admin privados y grupo Caja |
+| `v3.0.2` | Dic 31, 2026 | Latencia y Cuota IA | Primer contacto híbrido rápido y ruteo conservador multi-bolsa (`ADR 006`) |
 
 ---
 
@@ -89,6 +91,7 @@ Este repositorio público documenta **la evolución real del proyecto**, desde e
 - [ADR 003 — Subproceso Python aislado (PDF / HSV)](docs/adr/003-isolated-python-pipeline.md)
 - [ADR 004 — Defensa en profundidad en 4 anillos](docs/adr/004-four-ring-security.md)
 - [ADR 005 — Actualizaciones OTA atómicas con rollback](docs/adr/005-atomic-ota-rollback.md)
+- [ADR 006 — Primer contacto híbrido de baja latencia y ruteo consciente de cuota](docs/adr/006-fast-first-contact-and-quota-aware-routing.md)
 
 ---
 
@@ -116,7 +119,7 @@ Este proyecto tuvo dos etapas especialmente duras:
 .
 ├── .github/workflows/ci.yml   # Chequeo de sintaxis JS/Python + escaneo anti-secretos
 ├── docs/
-│   ├── adr/                   # Registros de decisión de arquitectura (5)
+│   ├── adr/                   # Registros de decisión de arquitectura (6)
 │   └── diagrams/              # Diagramas técnicos (5)
 ├── legacy-prototypes/bot.js   # Evolución v0.1.0 → v0.4.0 (ver historial de Git)
 ├── pipeline/img_to_pdf.py     # Pipeline Python 3.12 (PDF, HSV tinta, ZIP seguro)

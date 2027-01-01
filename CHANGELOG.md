@@ -2,6 +2,15 @@
 
 Todos los hitos relevantes de la evolución del bot de impresiones.
 
+## [v3.0.2] - 2026-12-31
+### Added
+- `ADR 006`: arquitectura de primer contacto híbrido de baja latencia (`~600 ms` + `0 ms` local en FAQs simples / `Flash` rápido en preguntas abiertas + protección anti-doble-saludo).
+- Documentación de ruteo conservador consciente de cuota (*Free Tier* multi-bolsa con `Gemini 3.x Flash`, `3.5 Flash-Lite` y `Gemma 4`) y cooldown diferenciado (`RPM` vs `RPD` diario de 2 golpes vs `404`).
+
+## [v3.0.1] - 2026-12-30
+### Security
+- Endurecimiento de autorización en comandos administrativos por mensaje directo y re-vinculación de grupo de Caja (`CWE-862`).
+
 ## [v3.0.0] - 2026-12-30
 ### Added
 - Flujo de CI en GitHub Actions (`syntax check` + `secret scan`).
